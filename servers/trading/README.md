@@ -7,12 +7,21 @@ This is a Phase 1 RPC client. The Trading Server owns gateways, account credenti
 | Status | get_server_status, list_gateways, get_gateway_status, get_gateway_snapshot, get_gateway_capabilities |
 | Accounts and activity | get_accounts, get_positions, get_orders, get_active_orders, get_order, get_trades |
 | Instruments and quotes | get_contracts, get_contract, search_contracts, get_tick, get_ticks, get_bars |
-| Opt-in subscription | subscribe_market_data |
+| Bounded market resources | subscribe_market_data, release_market_data |
+| Opt-in persistent history tracking | track_trade_history |
 | Opt-in transaction workflow | preview_order, preview_cancel, send_order, cancel_order, get_operation_status |
 
 Query responses identify the OMS cache, observed connection state, synchronization evidence and failed gateways. A present row may be stale while disconnected. An empty unsynchronized cache or missing tick is distinct from confirmed empty data. Account filtering uses IDs attributable to returned rows. A cache row with no attributable account does not imply that account had no activity. Standard pagination is bounded and valid within a server instance, using current snapshots rather than a frozen exchange view. Filter changes or server restarts invalidate cursors.
 
 The Phase 1 default vn.py language is deployment-dependent. Set `rpc.language` to match the server, including its locale for enum pickles. `rpc.timezone` specifies the source timezone for any naive vn.py timestamps.
+
+## Market data and fill coverage
+
+`get_tick` returns the cached tick and its freshness in `market_state`. In read-only mode `permissions.subscribe` defaults to `true`, uses the existing `market:read` grant, and permits a bounded temporary subscription. The Trading Server owns leasing, sharing, release and reconnect behavior. MCP polls for the first valid tick for up to `market_wait_seconds` (default 4), using `market_stale_seconds` (default 60) for freshness. Query results distinguish timeouts, disconnection, stale ticks, and exhausted subscription capacity. A temporary lease is released after the query and also expires server-side. Use `subscribe_market_data` only when the caller needs the lease for subsequent queries. `permissions.subscribe=false` permits cache reads with no subscription side effects.
+
+`get_bars` accepts `MINUTE`, `HOUR`, and `DAILY` for Binance Portfolio, ISO timestamps with offsets, and a page size up to 200. Each query is bounded to 31 days, with a tighter limit of 8,000 minutes for minute data. Split larger ranges into adjacent requests. `data_state=empty` means a successful empty query. Gateway capability, invalid requests, upstream errors and timeout use explicit error codes.
+
+`get_trades` returns scoped reconciliation evidence under `trade_history`, including tracked and synchronized contracts, coverage start, last successful reconciliation, and errors. `complete_in_scope` refers to the coverage reported by the upstream, which for Portfolio is the initial 24-hour window per tracked contract followed by cursor-based reconciliation. `track_trade_history` changes durable Trading Server state and is disabled by default. The query tools do not expand the tracking scope.
 
 ## Transaction lifecycle
 

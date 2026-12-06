@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 import os
 import socket
@@ -18,7 +18,7 @@ import pytest
 from pydantic import ValidationError
 from vnpy.rpc import RpcServer
 from vnpy.trader.constant import Direction, Exchange, Product
-from vnpy.trader.object import AccountData, ContractData, PositionData
+from vnpy.trader.object import AccountData, BarData, ContractData, PositionData, TickData
 
 from trading_mcp.auth import Verifier
 from trading_mcp.config import Config, OAuth, load
@@ -37,6 +37,10 @@ class Backend:
         self.calls = []
         self.timeout = False
         self.recovered = False
+        self.market_state = "not_subscribed"
+        self.lease_state = "live"
+        self.history_state = "synchronized_empty"
+        self.history_supported = False
         self.key = Ed25519PrivateKey.generate()
 
     def get_server_status(self):
@@ -53,6 +57,7 @@ class Backend:
         contract = ContractData(
             gateway_name=name, symbol="DEMO", exchange=Exchange.LOCAL, name="Demo future",
             product=Product.FUTURES, size=10, pricetick=1,
+            history_data=self.history_supported,
         )
         records = {
             "instance_id": self.instance, "sequence": 12,
@@ -66,6 +71,30 @@ class Backend:
             "orders": [], "trades": [], "active_orders": [], "ticks": [],
         }
         return records
+
+    def acquire_market_data(self, *args):
+        self.market_state = self.lease_state
+        return {"lease_id": "a" * 32, "state": "requested"}
+
+    def release_market_data(self, lease):
+        assert lease == "a" * 32
+        return {"released": True, "upstream": "release_requested"}
+
+    def get_market_data_state(self, gateway, contract, stale_after):
+        tick = TickData(gateway_name=gateway, symbol=contract.split(".")[0], exchange=Exchange.LOCAL,
+                        datetime=datetime.now(timezone.utc), last_price=100)
+        return {"state": self.market_state, "tick": tick if self.market_state in {"live", "stale"} else None}
+
+    def query_history(self, req, gateway):
+        assert req.start.utcoffset().total_seconds() == 8 * 3600
+        return [BarData(gateway_name=gateway, symbol=req.symbol, exchange=req.exchange,
+                        datetime=stamp, interval=req.interval) for stamp in (req.end, req.start)]
+
+    def get_trade_history_status(self, gateway, contract):
+        symbol = {"state": self.history_state, "synchronized": self.history_state == "synchronized_empty",
+                  "coverage_start_ms": 1770000000000, "last_success_at": "2026-02-03T00:00:00Z", "error": None}
+        return {"state": self.history_state, "initialized": symbol["synchronized"],
+                "scope": "tracked_scope", "symbols": {"DEMO.LOCAL": symbol}, "symbol": symbol}
 
     def call(self, method, *args, retry=False):
         self.calls.append(method)
@@ -108,6 +137,46 @@ def test_cache_and_filters():
     assert service.subscribe("MOCK", "DEMO.LOCAL")["state"] == "requested"
     with pytest.raises(RpcError, match="UNSUPPORTED"):
         service.bars("MOCK", "DEMO.LOCAL", "DAILY", "2026-01-01", "2026-01-03", 5)
+
+
+def test_tick_uses_bounded_lease_and_reports_timeout_and_staleness():
+    backend = Backend()
+    service = Queries(backend, Config(market_wait_seconds=0.1))
+    assert service.tick("MOCK", "DEMO.LOCAL")["market_state"]["state"] == "live"
+    assert backend.calls.count("acquire_market_data") == backend.calls.count("release_market_data") == 1
+    backend.market_state, backend.lease_state = "stale", "awaiting_first_tick"
+    assert service.tick("MOCK", "DEMO.LOCAL")["market_state"]["detail_code"] == "MARKET_WAIT_TIMEOUT"
+    assert backend.calls.count("release_market_data") == 2
+    readonly_no_market = Queries(backend, Config(permissions={"subscribe": False}))
+    backend.market_state = "stale"
+    result = readonly_no_market.tick("MOCK", "DEMO.LOCAL")
+    assert result["market_state"]["state"] == "stale" and not result["market_state"]["subscription_allowed"]
+    assert backend.calls.count("acquire_market_data") == 2
+
+
+@pytest.mark.parametrize("interval", ["MINUTE", "HOUR", "DAILY"])
+def test_history_routing_order_timezone_and_limit(interval):
+    backend = Backend()
+    backend.history_supported = True
+    result = Queries(backend, Config()).bars("MOCK", "DEMO.LOCAL", interval,
+        "2026-01-01T08:00:00+08:00", "2026-01-02T08:00:00+08:00", 1)
+    assert result["truncated"]
+    assert datetime.fromisoformat(result["items"][0]["datetime"]) == datetime(2026, 1, 1, tzinfo=timezone.utc)
+    assert result["items"][0]["interval"]["name"] == interval
+
+
+@pytest.mark.parametrize("state", ["not_tracked", "not_synchronized", "partial", "synchronized_empty", "failed"])
+def test_trade_coverage_and_unauthorized_tracking(state):
+    backend = Backend()
+    backend.history_state = state
+    service = Queries(backend, Config())
+    result = service.trades("MOCK", None, "DEMO.LOCAL", 50, None)
+    assert result["trade_history_state"] == state
+    assert result["complete_in_scope"] is (state == "synchronized_empty")
+    assert result["trade_history"]["MOCK"]["symbol"]["coverage_start_ms"] == 1770000000000
+    with pytest.raises(RpcError, match="TRADE_HISTORY_TRACK_DISABLED"):
+        service.track_trade_history("MOCK", "DEMO.LOCAL")
+    assert "track_trade_history" not in backend.calls
 
 
 def test_pagination_and_native_serialization():

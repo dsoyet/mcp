@@ -143,8 +143,8 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
     @app.tool(annotations=READ, structured_output=True)
     async def get_trades(gateway: str | None = None, account: str | None = None, contract: str | None = None,
                          limit: Limit = 50, cursor: str | None = None) -> dict[str, Any]:
-        """Read cached fills. Coverage depends on the upstream gateway."""
-        return await dispatch(("order:read",), query.view, "trades", gateway, account, contract, limit=limit, token=cursor)
+        """Read cached fills and reported sync coverage. Does not expand the tracked history scope."""
+        return await dispatch(("order:read",), query.trades, gateway, account, contract, limit, cursor)
 
     @app.tool(annotations=READ, structured_output=True)
     async def get_contracts(gateway: str | None = None, exchange: str | None = None,
@@ -163,10 +163,10 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
         """Search cached contract names and symbols without changing subscriptions."""
         return await dispatch(("market:read",), query.view, "contracts", gateway, exchange=exchange, search=search, limit=limit, token=cursor)
 
-    @app.tool(annotations=READ, structured_output=True)
+    @app.tool(annotations=SUBSCRIBE if config.permissions.subscribe else READ, structured_output=True)
     async def get_tick(gateway: str, vt_symbol: str) -> dict[str, Any]:
-        """Return the latest cached tick; a missing tick means no tick has been observed."""
-        return await dispatch(("market:read",), query.view, "ticks", gateway, contract=vt_symbol, limit=1)
+        """Read a tick and its freshness. May briefly lease a market subscription; stale ticks are marked."""
+        return await dispatch(("market:read",), query.tick, gateway, vt_symbol)
 
     @app.tool(annotations=READ, structured_output=True)
     async def get_ticks(gateway: str | None = None,
@@ -177,14 +177,25 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
 
     @app.tool(annotations=READ, structured_output=True)
     async def get_bars(gateway: str, vt_symbol: str, interval: str, start: str, end: str, limit: Limit = 200) -> dict[str, Any]:
-        """Query gateway history using a vn.py Interval name and timezone-qualified ISO timestamps."""
+        """Query bounded gateway history with a vn.py Interval name and ISO timestamps with time zones."""
         return await dispatch(("market:read",), query.bars, gateway, vt_symbol, interval, start, end, limit)
 
     if config.permissions.subscribe:
         @app.tool(annotations=SUBSCRIBE, structured_output=True)
         async def subscribe_market_data(gateway: str, vt_symbol: str) -> dict[str, Any]:
-            """Ask the gateway to subscribe; read get_tick afterwards for delivery."""
-            return await dispatch(("market:subscribe",), query.subscribe, gateway, vt_symbol)
+            """Lease a shared subscription for a limited time. Returns a lease ID for early release."""
+            return await dispatch(("market:read",), query.subscribe, gateway, vt_symbol)
+
+        @app.tool(annotations=SUBSCRIBE, structured_output=True)
+        async def release_market_data(lease_id: Annotated[str, Field(min_length=32, max_length=32)]) -> dict[str, Any]:
+            """Release this lease. Shared or unsupported upstream subscriptions may remain active."""
+            return await dispatch(("market:read",), query.release, lease_id)
+
+    if config.permissions.track_trade_history:
+        @app.tool(annotations=SUBSCRIBE, structured_output=True)
+        async def track_trade_history(gateway: str, vt_symbol: str) -> dict[str, Any]:
+            """Persistently track a contract for future fill reconciliation. Requires explicit server policy."""
+            return await dispatch(("order:read",), query.track_trade_history, gateway, vt_symbol)
 
     if trading is not None:
         @app.tool(annotations=SUBSCRIBE, structured_output=True)

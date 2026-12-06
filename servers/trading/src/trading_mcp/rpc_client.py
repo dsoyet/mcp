@@ -1,6 +1,16 @@
 from dataclasses import dataclass
 from typing import Any
 
+QUERY_ERRORS = {
+    "HISTORY_UNSUPPORTED", "HISTORY_INTERVAL_UNSUPPORTED", "HISTORY_RANGE_TOO_LARGE",
+    "HISTORY_RANGE_REQUIRES_ORDERED_TIMEZONE_AWARE_TIMES", "HISTORY_UPSTREAM_TIMEOUT",
+    "HISTORY_UPSTREAM_FAILED", "HISTORY_MALFORMED_RESPONSE", "HISTORY_CONTRACT_NOT_FOUND",
+    "MARKET_SUBSCRIPTION_LIMIT", "MARKET_SUBSCRIPTION_NOT_RELEASABLE", "MARKET_DISCONNECTED",
+    "MARKET_LEASE_INVALID", "CONTRACT_NOT_AVAILABLE", "TRADE_HISTORY_TRACK_LIMIT",
+    "TRADE_HISTORY_TRACK_RATE_LIMIT", "TRADE_HISTORY_TRACKING_UNSUPPORTED",
+    "GATEWAY_NOT_AUTHENTICATED", "UNKNOWN_OR_DISABLED_GATEWAY",
+}
+
 
 @dataclass
 class RpcError(Exception):
@@ -39,6 +49,9 @@ class PhaseOneClient:
             message = str(exc)
             if message.startswith("Timeout of "):
                 raise RpcError("RPC_TIMEOUT") from None
+            code = message.strip().splitlines()[-1].rpartition(": ")[2] if message.strip() else ""
+            if code in QUERY_ERRORS:
+                raise RpcError(code) from None
             if "UNKNOWN_GATEWAY" in message:
                 raise RpcError("GATEWAY_NOT_CONFIGURED") from None
             if "NotImplementedError" in message:

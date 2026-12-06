@@ -1,5 +1,6 @@
 import base64
 from datetime import datetime
+from time import monotonic, sleep
 import hashlib
 import json
 from typing import Annotated
@@ -177,13 +178,97 @@ class Queries:
         return matches[0]
 
     def subscribe(self, gateway, contract):
-        from vnpy.trader.object import SubscribeRequest
+        if not self.config.permissions.subscribe:
+            raise RpcError("MARKET_SUBSCRIPTION_DISABLED")
+        self.contract(gateway, contract)
+        lease = self.rpc.call("acquire_market_data", gateway, contract, False)
+        return {"ok": True, "gateway": gateway, "vt_symbol": contract, **lease}
 
-        item = self.contract(gateway, contract)
-        if not self.status(gateway)["gateways"][gateway].get("network"):
-            raise RpcError("GATEWAY_NOT_CONNECTED")
-        self.rpc.call("subscribe", SubscribeRequest(item.symbol, item.exchange), gateway)
-        return {"ok": True, "state": "requested", "gateway": gateway, "vt_symbol": contract}
+    def release(self, lease_id):
+        if not self.config.permissions.subscribe:
+            raise RpcError("MARKET_SUBSCRIPTION_DISABLED")
+        return {"ok": True, **self.rpc.call("release_market_data", lease_id)}
+
+    def tick(self, gateway, contract):
+        self.contract(gateway, contract)
+        cached = self.view("ticks", gateway, contract=contract, limit=1)
+
+        def market_state():
+            return self.rpc.call("get_market_data_state", gateway, contract, self.config.market_stale_seconds)
+
+        try:
+            state = market_state()
+        except RpcError as exc:
+            if exc.code == "RPC_METHOD_UNAVAILABLE":
+                return {**cached, "market_state": {"state": "coverage_not_reported"}}
+            raise
+        detail = None
+        if state["state"] in {"not_subscribed", "awaiting_first_tick", "stale"} and self.config.permissions.subscribe:
+            lease = None
+            try:
+                lease = self.rpc.call("acquire_market_data", gateway, contract)
+                deadline = monotonic() + self.config.market_wait_seconds
+                while True:
+                    state = market_state()
+                    if state["state"] in {"live", "disconnected"}:
+                        break
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        detail = "MARKET_WAIT_TIMEOUT"
+                        break
+                    sleep(min(0.2, remaining))
+            except RpcError as exc:
+                if exc.code not in {"MARKET_SUBSCRIPTION_LIMIT", "MARKET_SUBSCRIPTION_NOT_RELEASABLE",
+                                    "MARKET_DISCONNECTED", "RPC_METHOD_UNAVAILABLE"}:
+                    raise
+                detail = exc.code
+            finally:
+                if lease:
+                    try:
+                        self.rpc.call("release_market_data", lease["lease_id"])
+                    except RpcError:
+                        # Trading Server also expires every lease.
+                        detail = detail or "MARKET_LEASE_RELEASE_DEFERRED"
+        tick = state["tick"]
+        info = {k: v for k, v in state.items() if k != "tick"}
+        info.update(detail_code=detail, subscription_allowed=self.config.permissions.subscribe,
+                    tick_time=serialize(tick.datetime, self.timezone) if tick else None)
+        view_state = "present" if state["state"] == "live" else "no_tick_observed" if not tick else state["state"]
+        return {**cached, "market_state": info, "data_state": view_state,
+                "items": [serialize(tick, self.timezone)] if tick else [], "total_in_snapshot": int(tick is not None)}
+
+    def trades(self, gateway, account, contract, limit, token):
+        result = self.view("trades", gateway, account, contract, limit=limit, token=token)
+        coverage = {}
+        for name in result["gateways"]:
+            try:
+                history = self.rpc.call("get_trade_history_status", name, contract)
+            except RpcError as exc:
+                status = {"state": "coverage_not_reported", "error": exc.code, "complete_in_scope": False}
+            else:
+                symbols = history.get("symbols") or {}
+                selected = history.get("symbol", history)
+                status = {**history, "state": selected["state"], "tracked_symbols": sorted(symbols),
+                          "synchronized_symbols": sorted(k for k, v in symbols.items() if v["synchronized"]),
+                          "complete_in_scope": selected.get("synchronized", history["initialized"])
+                          and bool(history.get("scope"))}
+            coverage[name] = status
+        result["trade_history"] = coverage
+        result["complete_in_scope"] = bool(coverage) and not result["failures"] and all(
+            row["complete_in_scope"] for row in coverage.values()
+        )
+        if gateway in coverage and coverage[gateway]["state"] != "coverage_not_reported":
+            state = coverage[gateway]["state"]
+            result["trade_history_state"] = state
+            result["data_state"] = {"synchronized": "present", "synchronized_empty": "empty",
+                                    "partial": "partial"}.get(state, "not_synchronized")
+        return result
+
+    def track_trade_history(self, gateway, contract):
+        if not self.config.permissions.track_trade_history:
+            raise RpcError("TRADE_HISTORY_TRACK_DISABLED")
+        self.contract(gateway, contract)
+        return {"ok": True, **self.rpc.call("track_trade_history", gateway, contract)}
 
     def bars(self, gateway, contract, interval, start, end, limit):
         from vnpy.trader.constant import Interval
@@ -191,7 +276,7 @@ class Queries:
 
         item = self.contract(gateway, contract)
         if not item.history_data:
-            raise RpcError("UNSUPPORTED")
+            raise RpcError("HISTORY_UNSUPPORTED")
         try:
             beginning, ending = datetime.fromisoformat(start), datetime.fromisoformat(end)
             if beginning.tzinfo is None or ending.tzinfo is None or not 0 < (ending - beginning).total_seconds() <= 31 * 86400:
@@ -199,11 +284,15 @@ class Queries:
             request = HistoryRequest(item.symbol, item.exchange, beginning, ending, Interval[interval])
         except (ValueError, KeyError):
             raise RpcError("INVALID_HISTORY_RANGE_OR_INTERVAL") from None
+        if request.interval == Interval.MINUTE and (ending - beginning).total_seconds() > 8000 * 60:
+            raise RpcError("HISTORY_RANGE_TOO_LARGE")
         bars = self.rpc.call("query_history", request, gateway, retry=False)
         if bars is None:
             raise RpcError("HISTORY_UNAVAILABLE")
+        bars = sorted(bars, key=lambda bar: bar.datetime)
         return {
             "ok": True, "source": "gateway_history", "gateway": gateway,
+            "data_state": "present" if bars else "empty",
             "items": serialize(bars[:limit], self.timezone), "truncated": len(bars) > limit,
         }
 

@@ -62,7 +62,8 @@ class OAuth(Strict):
 class Permissions(Strict):
     read_only: bool = True
     allowed_gateways: list[str] = Field(default_factory=list)
-    subscribe: bool = False
+    subscribe: bool = True
+    track_trade_history: bool = False
     trading_accounts: list[str] = Field(default_factory=list)
     trading_symbols: list[str] = Field(default_factory=list)
     max_order_volume: Decimal = Field(default=Decimal("0"), ge=0, allow_inf_nan=False)
@@ -83,6 +84,8 @@ class Config(Strict):
     server: Server = Field(default_factory=Server)
     rpc: Rpc = Field(default_factory=Rpc)
     permissions: Permissions = Field(default_factory=Permissions)
+    market_wait_seconds: float = Field(default=4, ge=0.1, le=10)
+    market_stale_seconds: int = Field(default=60, ge=1, le=86400)
     oauth: OAuth | None = None
 
     @model_validator(mode="after")
