@@ -4,7 +4,6 @@ from time import monotonic, sleep
 import hashlib
 import json
 from typing import Annotated
-from zoneinfo import ZoneInfo
 
 from pydantic import Field
 
@@ -57,7 +56,6 @@ class Queries:
     def __init__(self, client, config):
         self.rpc = client
         self.config = config
-        self.timezone = ZoneInfo(config.rpc.timezone)
 
     def status(self, gateway=None):
         raw = self.rpc.call("get_server_status", retry=True)
@@ -136,7 +134,7 @@ class Queries:
             state["instance_id"], table, list(observed), gateway, account, contract, exchange, search, identity,
         ]).encode()).hexdigest()
         result = page(rows, limit, token, fingerprint)
-        result["items"] = [serialize(item, self.timezone) for item in result["items"]]
+        result["items"] = [serialize(item) for item in result["items"]]
         return {
             "ok": True, "source": "oms_cache", "instance_id": state["instance_id"],
             "recorded_at": state["recorded_at"], "gateways": observed, "failures": failures,
@@ -163,7 +161,7 @@ class Queries:
                 }
                 for name, flag in TABLES.items()
             },
-        }, self.timezone)
+        })
 
     def contract(self, gateway, contract):
         _, snaps, failures = self.snapshots(gateway)
@@ -232,10 +230,10 @@ class Queries:
         tick = state["tick"]
         info = {k: v for k, v in state.items() if k != "tick"}
         info.update(detail_code=detail, subscription_allowed=self.config.permissions.subscribe,
-                    tick_time=serialize(tick.datetime, self.timezone) if tick else None)
+                    tick_time=serialize(tick.datetime) if tick else None)
         view_state = "present" if state["state"] == "live" else "no_tick_observed" if not tick else state["state"]
         return {**cached, "market_state": info, "data_state": view_state,
-                "items": [serialize(tick, self.timezone)] if tick else [], "total_in_snapshot": int(tick is not None)}
+                "items": [serialize(tick)] if tick else [], "total_in_snapshot": int(tick is not None)}
 
     def trades(self, gateway, account, contract, limit, token):
         result = self.view("trades", gateway, account, contract, limit=limit, token=token)
@@ -289,11 +287,13 @@ class Queries:
         bars = self.rpc.call("query_history", request, gateway, retry=False)
         if bars is None:
             raise RpcError("HISTORY_UNAVAILABLE")
+        if any(bar.datetime is None or bar.datetime.utcoffset() is None for bar in bars):
+            raise RpcError("HISTORY_TIMESTAMP_UNAVAILABLE")
         bars = sorted(bars, key=lambda bar: bar.datetime)
         return {
             "ok": True, "source": "gateway_history", "gateway": gateway,
             "data_state": "present" if bars else "empty",
-            "items": serialize(bars[:limit], self.timezone), "truncated": len(bars) > limit,
+            "items": serialize(bars[:limit]), "truncated": len(bars) > limit,
         }
 
     def capabilities(self, gateway):

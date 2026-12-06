@@ -6,6 +6,7 @@ import socket
 import sys
 import time
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.rsa import generate_private_key
@@ -190,8 +191,19 @@ def test_pagination_and_native_serialization():
     backend.instance = "restarted"
     with pytest.raises(RpcError, match="STALE_CURSOR"):
         service.view("contracts", search="demo", limit=1, token=first["next_cursor"])
-    value = serialize([Decimal("0.000000101"), float("nan"), datetime(2026, 1, 1)], service.timezone)
-    assert value == ["0.000000101", None, "2026-01-01T00:00:00+00:00"]
+    value = serialize([Decimal("0.000000101"), float("nan"), datetime(2026, 1, 1)])
+    assert value == ["0.000000101", None, None]
+
+
+@pytest.mark.parametrize("name", ["UTC", "Asia/Shanghai", "Asia/Singapore", "America/New_York"])
+def test_mcp_timestamp_normalization_preserves_instant(name):
+    instant = datetime(2026, 7, 1, 12, 30, 10, tzinfo=timezone.utc)
+    local = instant.astimezone(ZoneInfo(name))
+    tick = TickData(gateway_name="MOCK", symbol="DEMO", exchange=Exchange.LOCAL,
+                    datetime=local, localtime=local.replace(tzinfo=None))
+    value = serialize(tick)
+    assert value["datetime"] == "2026-07-01T12:30:10+00:00"
+    assert value["localtime"] is None
 
 
 def test_config(tmp_path, monkeypatch):

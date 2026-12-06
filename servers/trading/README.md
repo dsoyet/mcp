@@ -13,7 +13,7 @@ This is a Phase 1 RPC client. The Trading Server owns gateways, account credenti
 
 Query responses identify the OMS cache, observed connection state, synchronization evidence and failed gateways. A present row may be stale while disconnected. An empty unsynchronized cache or missing tick is distinct from confirmed empty data. Account filtering uses IDs attributable to returned rows. A cache row with no attributable account does not imply that account had no activity. Standard pagination is bounded and valid within a server instance, using current snapshots rather than a frozen exchange view. Filter changes or server restarts invalidate cursors.
 
-The Phase 1 default vn.py language is deployment-dependent. Set `rpc.language` to match the server, including its locale for enum pickles. `rpc.timezone` specifies the source timezone for any naive vn.py timestamps.
+Set `rpc.language` to match Phase 1, including its locale for enum pickles. MCP emits timestamp values as ISO 8601 UTC. The Gateway and Trading Server identify the source zone of native fields. MCP returns `null` for an unqualified timestamp, including `localtime` from older RPC servers. The legacy `rpc.timezone` config key is accepted for compatibility and no longer assigns an offset to unauthenticated wall-clock values. `market_state.received_at` is Trading Server reception time, and `age_seconds` measures elapsed time since reception. Historical request times must include a numeric offset or `Z`. Present times in the user's timezone at the UI layer.
 
 ## Market data and fill coverage
 

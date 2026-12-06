@@ -1,9 +1,8 @@
 from dataclasses import fields, is_dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from enum import Enum
 from math import isfinite
-from zoneinfo import ZoneInfo
 
 IDS = (
     "vt_symbol", "vt_orderid", "vt_tradeid", "vt_positionid", "vt_accountid",
@@ -16,11 +15,11 @@ SAFE_EXTRA = {
 }
 
 
-def serialize(value, timezone: ZoneInfo):
+def serialize(value):
     if isinstance(value, Enum):
-        return {"name": value.name, "value": serialize(value.value, timezone)}
+        return {"name": value.name, "value": serialize(value.value)}
     if isinstance(value, datetime):
-        return (value if value.tzinfo else value.replace(tzinfo=timezone)).isoformat()
+        return value.astimezone(timezone.utc).isoformat() if value.utcoffset() is not None else None
     if isinstance(value, date):
         return value.isoformat()
     if isinstance(value, Decimal):
@@ -30,14 +29,14 @@ def serialize(value, timezone: ZoneInfo):
     if value is None or isinstance(value, (bool, int, str)):
         return value
     if isinstance(value, (tuple, list)):
-        return [serialize(item, timezone) for item in value]
+        return [serialize(item) for item in value]
     if isinstance(value, dict):
-        return {key: serialize(item, timezone) for key, item in value.items() if isinstance(key, str)}
+        return {key: serialize(item) for key, item in value.items() if isinstance(key, str)}
     if is_dataclass(value):
         data = {field.name: getattr(value, field.name) for field in fields(value) if field.name != "extra"}
         data.update({key: getattr(value, key) for key in IDS if hasattr(value, key)})
         extra = getattr(value, "extra", None)
         if isinstance(extra, dict):
             data["extra"] = {key: extra[key] for key in SAFE_EXTRA & extra.keys()}
-        return serialize(data, timezone)
+        return serialize(data)
     return None
