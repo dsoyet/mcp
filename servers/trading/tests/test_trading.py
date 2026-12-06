@@ -233,11 +233,14 @@ def test_real_rs256_verifier_signature_and_claims():
     }
 
     async def check():
-        def signed(values):
-            return jwt.encode(values, private, algorithm="RS256", headers={"kid": "test"})
+        def signed(values, typ="at+jwt"):
+            return jwt.encode(values, private, algorithm="RS256", headers={"kid": "test", "typ": typ})
         good = await verifier.verify_token(signed(claims))
         assert good.subject == "operator"
-        for invalid in ({"aud": "elsewhere"}, {"client_id": "another"}, {"exp": 5}, {"iss": "https://elsewhere.example"}):
+        scp = {key: value for key, value in claims.items() if key != "scope"} | {"scp": ["mcp:read", "account:read"]}
+        assert set((await verifier.verify_token(signed(scp))).scopes) == {"mcp:read", "account:read"}
+        assert await verifier.verify_token(signed(claims, "JWT")) is None
+        for invalid in ({"aud": "elsewhere"}, {"client_id": "another"}, {"exp": 5}, {"iss": "https://elsewhere.example"}, {"scp": ["order:submit"]}):
             assert await verifier.verify_token(signed(claims | invalid)) is None
     asyncio.run(check())
 
@@ -247,9 +250,11 @@ def test_streamable_http_auth_and_scopes():
         async def verify_token(self, token):
             if token != "fixture":
                 return None
-            return AccessToken(token=token, client_id="mcp-test", scopes=["mcp:read", "status:read"], subject="test", resource=AUTH["resource"])
+            return AccessToken(token=token, client_id="mcp-test", scopes=["mcp:read"], subject="test", resource=AUTH["resource"])
 
-    mcp = create_server(Config(server={"transport": "streamable-http"}, oauth=AUTH), Backend(), Tokens())
+    mcp = create_server(Config(
+        server={"transport": "streamable-http"}, oauth=AUTH | {"read_scope_grants": ["status:read"]},
+    ), Backend(), Tokens())
     app = mcp.streamable_http_app()
 
     async def call():

@@ -3,6 +3,7 @@ import os
 from decimal import Decimal
 from pathlib import Path
 import tomllib
+from typing import Literal
 from urllib.parse import urlsplit
 
 from platformdirs import user_config_path, user_state_path
@@ -43,6 +44,9 @@ class OAuth(Strict):
     jwks_url: str
     client_id: str
     access_scope: str = "mcp:read"
+    read_scope_grants: list[Literal[
+        "status:read", "market:read", "account:read", "position:read", "order:read"
+    ]] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def https_urls(self):

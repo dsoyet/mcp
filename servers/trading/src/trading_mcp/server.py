@@ -59,7 +59,10 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
         actor = "local"
         if http:
             token = get_access_token()
-            if not token or not set(scopes) <= set(token.scopes):
+            granted = set(token.scopes) if token else set()
+            if config.oauth.access_scope in granted:
+                granted.update(config.oauth.read_scope_grants)
+            if token is None or not set(scopes) <= granted:
                 return error("INSUFFICIENT_SCOPE")
             actor = getattr(token, "subject", None)
             if subject and not actor:
