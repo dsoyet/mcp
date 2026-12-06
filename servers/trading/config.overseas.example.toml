@@ -1,0 +1,20 @@
+[server]
+transport = "streamable-http"
+host = "127.0.0.1"
+port = 8080
+
+[rpc]
+request_address = "tcp://127.0.0.1:4101"
+language = "en_US"
+timezone = "UTC"
+
+[permissions]
+read_only = true
+allowed_gateways = ["BINANCE_SPOT_LIVE", "BINANCE_PORTFOLIO_LIVE", "IB_LIVE"]
+
+[oauth]
+issuer = "https://login.example.org"
+resource = "https://overseas.example.org/mcp"
+audience = "https://overseas.example.org/mcp"
+jwks_url = "https://login.example.org/jwks.json"
+client_id = "trading-overseas"

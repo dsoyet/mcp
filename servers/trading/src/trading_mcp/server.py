@@ -1,0 +1,232 @@
+import argparse
+import asyncio
+from importlib import import_module
+import os
+from pathlib import Path
+import signal
+from typing import Annotated, Any
+from urllib.parse import urlsplit
+
+from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ToolAnnotations
+from pydantic import Field
+from starlette.responses import JSONResponse
+
+from .auth import Verifier, auth_settings
+from .config import Config, load
+from .queries import Limit, Queries, error
+from .rpc_client import PhaseOneClient, RpcError
+from .transactions import Order, Cancel, Transactions, operator
+
+READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
+SUBSCRIBE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
+TRADE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
+
+
+def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
+    http = config.server.transport == "streamable-http"
+    if rpc is None:
+        os.environ["LANGUAGE"] = config.rpc.language
+        # vn.py installs a SIGINT handler on import, which requires the main thread.
+        handler = signal.getsignal(signal.SIGINT)
+        try:
+            import_module("vnpy.rpc")
+        finally:
+            signal.signal(signal.SIGINT, handler)
+        rpc = PhaseOneClient(config.rpc.request_address, config.rpc.timeout_ms)
+    query = Queries(rpc, config)
+    trading = Transactions(config, query) if not config.permissions.read_only else None
+    oauth = {}
+    if http:
+        authority = urlsplit(config.oauth.resource).netloc
+        oauth = {
+            "token_verifier": verifier or Verifier(config.oauth),
+            "auth": auth_settings(config.oauth),
+            "transport_security": TransportSecuritySettings(
+                enable_dns_rebinding_protection=True,
+                allowed_hosts=[authority, "127.0.0.1:*", "localhost:*", "[::1]:*"],
+                allowed_origins=[f"https://{authority}"],
+            ),
+        }
+    app = FastMCP(
+        config.server.name, host=config.server.host, port=config.server.port,
+        stateless_http=True, json_response=True, **oauth,
+    )
+
+    async def dispatch(scopes, function, *args, subject=False, **kwargs):
+        actor = "local"
+        if http:
+            token = get_access_token()
+            if not token or not set(scopes) <= set(token.scopes):
+                return error("INSUFFICIENT_SCOPE")
+            actor = getattr(token, "subject", None)
+            if subject and not actor:
+                return error("AUTHENTICATED_SUBJECT_REQUIRED")
+        try:
+            if subject:
+                kwargs["actor"] = actor
+            return await asyncio.to_thread(function, *args, **kwargs)
+        except RpcError as exc:
+            return error(exc.code)
+
+    @app.custom_route("/healthz", methods=["GET"])
+    async def health(_request):
+        try:
+            state = await asyncio.to_thread(query.status)
+            ready = bool(state["rpc_active"])
+        except RpcError:
+            ready = False
+        return JSONResponse({"ready": ready}, status_code=200 if ready else 503)
+
+    @app.tool(annotations=READ, structured_output=True)
+    async def get_server_status() -> dict[str, Any]:
+        """Return configured, authorized gateway states and the server instance."""
+        return await dispatch(("status:read",), query.status)
+
+    @app.tool(annotations=READ, structured_output=True)
+    async def list_gateways() -> dict[str, Any]:
+        """Discover configured gateways and their connection states."""
+        return await dispatch(("status:read",), query.status)
+
+    @app.tool(annotations=READ, structured_output=True)
+    async def get_gateway_status(gateway: str) -> dict[str, Any]:
+        """Return the connection and synchronization evidence for one gateway."""
+        return await dispatch(("status:read",), query.status, gateway)
+
+    @app.tool(annotations=READ, structured_output=True)
+    async def get_gateway_capabilities(gateway: str) -> dict[str, Any]:
+        """Return available capability evidence; history may vary by contract."""
+        return await dispatch(("status:read", "market:read"), query.capabilities, gateway)
+
+    @app.tool(annotations=READ, structured_output=True)
+    async def get_gateway_snapshot(gateway: str, limit_per_table: Limit = 10) -> dict[str, Any]:
+        """Read a bounded atomic OMS snapshot with table counts and sync flags."""
+        return await dispatch(
+            ("status:read", "account:read", "position:read", "order:read", "market:read"),
+            query.gateway_snapshot, gateway, limit_per_table,
+        )
+
+    @app.tool(annotations=READ, structured_output=True)
+    async def get_accounts(gateway: str | None = None, account: str | None = None,
+                           limit: Limit = 50, cursor: str | None = None) -> dict[str, Any]:
+        """Read cached account values; filter by source account or vn.py account ID."""
+        return await dispatch(("account:read",), query.view, "accounts", gateway, account, limit=limit, token=cursor)
+
+    @app.tool(annotations=READ, structured_output=True)
+    async def get_positions(gateway: str | None = None, account: str | None = None, contract: str | None = None,
+                            limit: Limit = 50, cursor: str | None = None) -> dict[str, Any]:
+        """Read cached positions. Contract is the native vt_symbol."""
+        return await dispatch(("position:read",), query.view, "positions", gateway, account, contract, limit=limit, token=cursor)
+
+    @app.tool(annotations=READ, structured_output=True)
+    async def get_orders(gateway: str | None = None, account: str | None = None, contract: str | None = None,
+                         limit: Limit = 50, cursor: str | None = None) -> dict[str, Any]:
+        """Read cached orders within the available synchronization scope."""
+        return await dispatch(("order:read",), query.view, "orders", gateway, account, contract, limit=limit, token=cursor)
+
+    @app.tool(annotations=READ, structured_output=True)
+    async def get_active_orders(gateway: str | None = None, account: str | None = None, contract: str | None = None,
+                                limit: Limit = 50, cursor: str | None = None) -> dict[str, Any]:
+        """Read the active-order cache; an unsynchronized cache is not evidence of zero orders."""
+        return await dispatch(("order:read",), query.view, "active_orders", gateway, account, contract, limit=limit, token=cursor)
+
+    @app.tool(annotations=READ, structured_output=True)
+    async def get_order(vt_orderid: str, gateway: str) -> dict[str, Any]:
+        """Find an order by full vn.py vt_orderid and its gateway."""
+        return await dispatch(("order:read",), query.view, "orders", gateway, identity=vt_orderid, limit=1)
+
+    @app.tool(annotations=READ, structured_output=True)
+    async def get_trades(gateway: str | None = None, account: str | None = None, contract: str | None = None,
+                         limit: Limit = 50, cursor: str | None = None) -> dict[str, Any]:
+        """Read cached fills. Coverage depends on the upstream gateway."""
+        return await dispatch(("order:read",), query.view, "trades", gateway, account, contract, limit=limit, token=cursor)
+
+    @app.tool(annotations=READ, structured_output=True)
+    async def get_contracts(gateway: str | None = None, exchange: str | None = None,
+                            limit: Limit = 50, cursor: str | None = None) -> dict[str, Any]:
+        """List cached native contracts with paging."""
+        return await dispatch(("market:read",), query.view, "contracts", gateway, exchange=exchange, limit=limit, token=cursor)
+
+    @app.tool(annotations=READ, structured_output=True)
+    async def get_contract(gateway: str, vt_symbol: str) -> dict[str, Any]:
+        """Find a cached contract by its gateway and full native symbol."""
+        return await dispatch(("market:read",), query.view, "contracts", gateway, contract=vt_symbol, limit=1)
+
+    @app.tool(annotations=READ, structured_output=True)
+    async def search_contracts(search: str, gateway: str | None = None, exchange: str | None = None,
+                               limit: Limit = 50, cursor: str | None = None) -> dict[str, Any]:
+        """Search cached contract names and symbols without changing subscriptions."""
+        return await dispatch(("market:read",), query.view, "contracts", gateway, exchange=exchange, search=search, limit=limit, token=cursor)
+
+    @app.tool(annotations=READ, structured_output=True)
+    async def get_tick(gateway: str, vt_symbol: str) -> dict[str, Any]:
+        """Return the latest cached tick; a missing tick means no tick has been observed."""
+        return await dispatch(("market:read",), query.view, "ticks", gateway, contract=vt_symbol, limit=1)
+
+    @app.tool(annotations=READ, structured_output=True)
+    async def get_ticks(gateway: str | None = None,
+                        vt_symbols: Annotated[list[str], Field(max_length=100)] | None = None,
+                        exchange: str | None = None, limit: Limit = 50, cursor: str | None = None) -> dict[str, Any]:
+        """Return paged latest ticks from the OMS cache."""
+        return await dispatch(("market:read",), query.view, "ticks", gateway, contract=vt_symbols, exchange=exchange, limit=limit, token=cursor)
+
+    @app.tool(annotations=READ, structured_output=True)
+    async def get_bars(gateway: str, vt_symbol: str, interval: str, start: str, end: str, limit: Limit = 200) -> dict[str, Any]:
+        """Query gateway history using a vn.py Interval name and timezone-qualified ISO timestamps."""
+        return await dispatch(("market:read",), query.bars, gateway, vt_symbol, interval, start, end, limit)
+
+    if config.permissions.subscribe:
+        @app.tool(annotations=SUBSCRIBE, structured_output=True)
+        async def subscribe_market_data(gateway: str, vt_symbol: str) -> dict[str, Any]:
+            """Ask the gateway to subscribe; read get_tick afterwards for delivery."""
+            return await dispatch(("market:subscribe",), query.subscribe, gateway, vt_symbol)
+
+    if trading is not None:
+        @app.tool(annotations=SUBSCRIBE, structured_output=True)
+        async def preview_order(order: Order) -> dict[str, Any]:
+            """Prepare an order intent for independent operator approval. This never submits an order."""
+            return await dispatch(("order:preview",), trading.prepare, "submit", order, subject=True)
+
+        @app.tool(annotations=SUBSCRIBE, structured_output=True)
+        async def preview_cancel(order: Cancel) -> dict[str, Any]:
+            """Prepare a cancellation intent for independent operator approval."""
+            return await dispatch(("order:preview",), trading.prepare, "cancel", order, subject=True)
+
+        @app.tool(annotations=TRADE, structured_output=True)
+        async def send_order(request_id: str) -> dict[str, Any]:
+            """Submit the exact independently approved intent once."""
+            return await dispatch(("order:submit",), trading.execute, request_id, "submit", subject=True)
+
+        @app.tool(annotations=TRADE, structured_output=True)
+        async def cancel_order(request_id: str) -> dict[str, Any]:
+            """Cancel the order in the independently approved intent once."""
+            return await dispatch(("order:cancel",), trading.execute, request_id, "cancel", subject=True)
+
+        @app.tool(annotations=READ, structured_output=True)
+        async def get_operation_status(request_id: str) -> dict[str, Any]:
+            """Read the durable status. UNKNOWN requires reconciliation and is not authorization to retry."""
+            return await dispatch(("order:read",), trading.status, request_id, subject=True)
+    return app
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("command", choices=["serve", "show", "approve"], nargs="?", default="serve")
+    parser.add_argument("request_id", nargs="?")
+    parser.add_argument("--digest")
+    parser.add_argument("--signing-key", type=Path)
+    args = parser.parse_args()
+    config = load(args.config)
+    if args.command == "serve":
+        create_server(config).run(transport=config.server.transport)
+    else:
+        if config.permissions.read_only or not args.request_id:
+            parser.error("Trading mode and request ID are required")
+        operator(config, args.command, args.request_id, args.digest, args.signing_key)
+
+
+if __name__ == "__main__":
+    main()

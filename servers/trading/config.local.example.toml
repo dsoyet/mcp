@@ -1,0 +1,12 @@
+[server]
+transport = "stdio"
+
+[rpc]
+request_address = "tcp://127.0.0.1:4101"
+language = "en_US"
+timezone = "UTC"
+
+[permissions]
+read_only = true
+subscribe = false
+allowed_gateways = []

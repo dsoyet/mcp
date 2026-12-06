@@ -1,0 +1,187 @@
+"""Optional Phase 1 RPC registration; run this inside Trading Server, never in MCP."""
+from base64 import b64decode
+from contextlib import closing
+from decimal import Decimal
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+from time import time
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.serialization import load_pem_public_key
+from pydantic import Field, ValidationError
+
+from .config import Strict
+from .transactions import Cancel, Order, Positive, approval_message
+
+
+class Venue(Strict):
+    account: str
+    symbols: list[str] = Field(min_length=1)
+    max_order_volume: Positive
+    max_order_notional: Positive
+
+
+class Policy(Strict):
+    public_key_file: Path
+    accounts: dict[str, Venue] = Field(min_length=1)
+
+
+class TradingGuard:
+    def __init__(self, main, policy, database: Path):
+        self.main = main
+        self.policy = Policy.model_validate(policy)
+        self.database = database
+        public_key = load_pem_public_key(self.policy.public_key_file.read_bytes())
+        if not isinstance(public_key, Ed25519PublicKey):
+            raise ValueError("Ed25519 operator public key required")
+        self.key = public_key
+        try:
+            os.close(os.open(database, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        except FileExistsError:
+            pass
+        with closing(self.db()) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS operations (
+                id TEXT PRIMARY KEY, message BLOB NOT NULL, state TEXT NOT NULL,
+                result TEXT NOT NULL
+            )""")
+
+    def db(self):
+        return sqlite3.connect(self.database, timeout=5)
+
+    def get_trading_protocol(self):
+        return {
+            "version": 1, "operator_approval": True, "durable_request_ids": True,
+            "gateways": sorted(self.policy.accounts),
+        }
+
+    @staticmethod
+    def denied(*args, **kwargs):
+        raise PermissionError("SIGNED_TRADING_RPC_REQUIRED")
+
+    def parse(self, action, payload):
+        from vnpy.trader.constant import Direction, Exchange, Offset, OrderType
+        from vnpy.trader.object import OrderRequest
+
+        if action == "submit":
+            intent = Order.model_validate(payload)
+        elif action == "cancel":
+            intent = Cancel.model_validate(payload)
+        else:
+            raise ValueError("UNSUPPORTED_ACTION")
+        venue = self.policy.accounts.get(intent.gateway)
+        if venue is None or intent.account != venue.account:
+            raise PermissionError("GATEWAY_OR_ACCOUNT_FORBIDDEN")
+        runtime = self.main.runtime
+        entry = runtime.entry(intent.gateway)
+        gate = self.main.gateways[intent.gateway]
+        row = runtime.snapshot()["gateways"][intent.gateway]
+        if (
+            not runtime.policy.allow_trading or not entry.get("enable_trading")
+            or row["state"] != "READY" or action == "submit" and row.get("trading_ready") is False
+        ):
+            raise PermissionError("GATEWAY_TRADING_NOT_READY")
+        source_account = getattr(gate, "source_account", None)
+        if source_account is not None and source_account != intent.account:
+            raise PermissionError("CONNECTED_ACCOUNT_MISMATCH")
+        if action == "cancel":
+            order = self.main.get_order(intent.vt_orderid)
+            if order is None or order.gateway_name != intent.gateway or not order.is_active():
+                raise ValueError("ACTIVE_ORDER_NOT_FOUND")
+            if order.vt_symbol not in venue.symbols:
+                raise PermissionError("CONTRACT_FORBIDDEN")
+            return intent.gateway, order.create_cancel_request()
+        if intent.order_type not in {"LIMIT", "FAK", "FOK"}:
+            raise ValueError("UNPRICED_ORDER_UNSUPPORTED")
+        request = OrderRequest(
+            symbol=intent.symbol, exchange=Exchange[intent.exchange],
+            direction=Direction[intent.direction], offset=Offset[intent.offset],
+            type=OrderType[intent.order_type], volume=float(intent.volume), price=float(intent.price),
+            reference=intent.reference,
+        )
+        if request.vt_symbol not in venue.symbols:
+            raise PermissionError("CONTRACT_FORBIDDEN")
+        contract = self.main.get_contract(request.vt_symbol)
+        if contract is None or contract.gateway_name != intent.gateway:
+            raise ValueError("CONTRACT_UNAVAILABLE")
+        if intent.volume > venue.max_order_volume:
+            raise PermissionError("ORDER_VOLUME_LIMIT")
+        size = Decimal(str(contract.size))
+        if size <= 0 or intent.price * intent.volume * size > venue.max_order_notional:
+            raise PermissionError("ORDER_NOTIONAL_LIMIT")
+        return intent.gateway, request
+
+    def preview_trading_intent(self, action, payload):
+        try:
+            self.parse(action, payload)
+        except (ValueError, PermissionError, ValidationError, KeyError, ArithmeticError):
+            return {"valid": False}
+        return {"valid": True}
+
+    def get_trading_operation(self, request_id, actor):
+        with closing(self.db()) as db:
+            result = db.execute("SELECT message,result FROM operations WHERE id=?", (request_id,)).fetchone()
+        if result is None or json.loads(result[0])[2] != actor:
+            return {"state": "UNKNOWN"}
+        return json.loads(result[1])
+
+    def execute_trading_intent(self, request_id, action, payload, approval):
+        try:
+            actor, expires, signature = (approval[key] for key in ("actor", "expires", "signature"))
+            if not (
+                isinstance(request_id, str) and re.fullmatch(r"[0-9a-f]{32}", request_id)
+                and isinstance(actor, str) and 0 < len(actor) <= 256
+                and type(expires) is int and isinstance(signature, str) and len(signature) == 88
+            ):
+                raise ValueError
+            message = approval_message(request_id, actor, action, payload, expires)
+            self.key.verify(b64decode(signature, altchars=b"-_", validate=True), message)
+        except (KeyError, TypeError, ValueError, InvalidSignature):
+            return {"state": "REJECTED", "code": "INVALID_OPERATOR_APPROVAL"}
+        with closing(self.db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute("SELECT message,result FROM operations WHERE id=?", (request_id,)).fetchone()
+            if existing:
+                if existing[0] != message:
+                    return {"state": "REJECTED", "code": "CONFLICTING_REQUEST_ID"}
+                return json.loads(existing[1])
+            if not time() < expires <= time() + 300:
+                return {"state": "REJECTED", "code": "APPROVAL_EXPIRED"}
+            unknown = {"state": "UNKNOWN"}
+            db.execute("INSERT INTO operations VALUES (?,?,?,?)",
+                       (request_id, message, "UNKNOWN", json.dumps(unknown)))
+
+        try:
+            gateway, request = self.parse(action, payload)
+        except (ValueError, PermissionError, ValidationError, KeyError, ArithmeticError):
+            result = {"state": "REJECTED", "code": "SERVER_POLICY_REJECTED"}
+        else:
+            try:
+                if action == "submit":
+                    vt_orderid = self.main.send_order(request, gateway)
+                    result = {"state": "ACCEPTED", "vt_orderid": vt_orderid} if vt_orderid else unknown
+                else:
+                    self.main.cancel_order(request, gateway)
+                    result = {"state": "ACCEPTED"}
+            except Exception:
+                result = unknown
+        with closing(self.db()) as db, db:
+            db.execute("UPDATE operations SET state=?,result=? WHERE id=?",
+                       (result["state"], json.dumps(result), request_id))
+        return result
+
+    def install(self, rpc):
+        def send_order(*args, **kwargs):
+            self.denied(*args, **kwargs)
+
+        def cancel_order(*args, **kwargs):
+            self.denied(*args, **kwargs)
+
+        rpc.register(send_order)
+        rpc.register(cancel_order)
+        for method in (self.get_trading_protocol, self.preview_trading_intent,
+                       self.execute_trading_intent, self.get_trading_operation):
+            rpc.register(method)

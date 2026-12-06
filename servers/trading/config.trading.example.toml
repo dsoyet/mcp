@@ -1,0 +1,14 @@
+[server]
+transport = "stdio"
+
+[rpc]
+request_address = "tcp://127.0.0.1:4101"
+language = "en_US"
+
+[permissions]
+read_only = false
+allowed_gateways = ["MOCK"]
+trading_accounts = ["test-account"]
+trading_symbols = ["DEMO.LOCAL"]
+max_order_volume = "1"
+max_order_notional = "100"

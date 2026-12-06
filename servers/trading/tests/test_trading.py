@@ -1,0 +1,270 @@
+import asyncio
+from datetime import datetime
+from decimal import Decimal
+import os
+import socket
+import sys
+import time
+from types import SimpleNamespace
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.rsa import generate_private_key
+import httpx
+import jwt
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.server.auth.provider import AccessToken
+import pytest
+from pydantic import ValidationError
+from vnpy.rpc import RpcServer
+from vnpy.trader.constant import Direction, Exchange, Product
+from vnpy.trader.object import AccountData, ContractData, PositionData
+
+from trading_mcp.auth import Verifier
+from trading_mcp.config import Config, OAuth, load
+from trading_mcp.queries import Queries
+from trading_mcp.rpc_client import PhaseOneClient, RpcError
+from trading_mcp.serialization import serialize
+from trading_mcp.server import create_server
+from trading_mcp.transactions import Cancel, Order, Transactions, approval_message
+
+
+class Backend:
+    def __init__(self):
+        self.instance = "test-instance"
+        self.enabled = True
+        self.transaction = False
+        self.calls = []
+        self.timeout = False
+        self.recovered = False
+        self.key = Ed25519PrivateKey.generate()
+
+    def get_server_status(self):
+        row = {
+            "enabled": self.enabled, "kind": "fixture", "state": "READY",
+            "contracts_seen": True, "account_initialized": True, "positions_initialized": True, "network": True,
+        }
+        return {
+            "instance_id": self.instance, "recorded_at": "2026-01-01T00:00:00+00:00",
+            "readonly": True, "rpc_active": True, "gateways": {"MOCK": row, "SECOND": row},
+        }
+
+    def get_gateway_snapshot(self, name):
+        contract = ContractData(
+            gateway_name=name, symbol="DEMO", exchange=Exchange.LOCAL, name="Demo future",
+            product=Product.FUTURES, size=10, pricetick=1,
+        )
+        records = {
+            "instance_id": self.instance, "sequence": 12,
+            "status": self.get_server_status()["gateways"][name],
+            "accounts": [AccountData(gateway_name=name, accountid="sample", balance=100)],
+            "positions": [
+                PositionData(gateway_name=name, symbol="DEMO", exchange=Exchange.LOCAL,
+                             direction=Direction.LONG, volume=2)
+            ],
+            "contracts": [contract],
+            "orders": [], "trades": [], "active_orders": [], "ticks": [],
+        }
+        return records
+
+    def call(self, method, *args, retry=False):
+        self.calls.append(method)
+        if method == "get_trading_protocol":
+            if not self.transaction:
+                raise RpcError("RPC_METHOD_UNAVAILABLE")
+            return {
+                "version": 1, "operator_approval": True, "durable_request_ids": True,
+                "gateways": ["MOCK"],
+            }
+        if method == "preview_trading_intent":
+            return {"valid": True}
+        if method == "get_trading_operation":
+            return {"state": "ACCEPTED", "vt_orderid": "MOCK.42"} if self.recovered else {"state": "UNKNOWN"}
+        if method == "execute_trading_intent":
+            from base64 import urlsafe_b64decode
+
+            request_id, action, payload, approval = args
+            message = approval_message(request_id, approval["actor"], action, payload, approval["expires"])
+            self.key.public_key().verify(urlsafe_b64decode(approval["signature"]), message)
+            if self.timeout:
+                raise RpcError("RPC_TIMEOUT")
+            return {"state": "ACCEPTED", "vt_orderid": "MOCK.42"}
+        if method == "subscribe":
+            return None
+        return getattr(self, method)(*args)
+
+
+def test_cache_and_filters():
+    backend = Backend()
+    service = Queries(backend, Config(permissions={"allowed_gateways": ["MOCK"]}))
+    assert list(service.status()["gateways"]) == ["MOCK"]
+    with pytest.raises(RpcError, match="GATEWAY_NOT_CONFIGURED_OR_ALLOWED"):
+        service.status("SECOND")
+    results = service.view("accounts", account="MOCK.sample")
+    assert results["items"][0]["vt_accountid"] == "MOCK.sample"
+    assert service.view("positions", account="unknown")["failures"] == {"MOCK": "ACCOUNT_FILTER_UNAVAILABLE"}
+    assert service.view("orders")["data_state"] == "not_synchronized"
+    assert service.view("ticks", contract=["DEMO.LOCAL"])["data_state"] == "no_tick_observed"
+    assert service.subscribe("MOCK", "DEMO.LOCAL")["state"] == "requested"
+    with pytest.raises(RpcError, match="UNSUPPORTED"):
+        service.bars("MOCK", "DEMO.LOCAL", "DAILY", "2026-01-01", "2026-01-03", 5)
+
+
+def test_pagination_and_native_serialization():
+    backend = Backend()
+    service = Queries(backend, Config())
+    first = service.view("contracts", search="demo", limit=1)
+    second = service.view("contracts", search="demo", limit=1, token=first["next_cursor"])
+    assert first["items"][0]["gateway_name"] != second["items"][0]["gateway_name"]
+    assert first["items"][0]["product"]["name"] == "FUTURES"
+    assert second["next_cursor"] is None
+    backend.instance = "restarted"
+    with pytest.raises(RpcError, match="STALE_CURSOR"):
+        service.view("contracts", search="demo", limit=1, token=first["next_cursor"])
+    value = serialize([Decimal("0.000000101"), float("nan"), datetime(2026, 1, 1)], service.timezone)
+    assert value == ["0.000000101", None, "2026-01-01T00:00:00+00:00"]
+
+
+def test_config(tmp_path, monkeypatch):
+    path = tmp_path / "config.toml"
+    path.write_text('[permissions]\nallowed_gateways=["MOCK"]\n', encoding="utf-8")
+    monkeypatch.setenv("TRADING_MCP_RPC_ADDRESS", "tcp://127.0.0.1:4201")
+    assert load(path).rpc.request_address.endswith(":4201")
+    with pytest.raises(ValidationError):
+        Config(rpc={"request_address": "tcp://public.example.org:4101"})
+    with pytest.raises(ValidationError):
+        Config(server={"transport": "streamable-http"})
+    with pytest.raises(ValidationError):
+        Config(permissions={"read_only": False})
+
+
+@pytest.mark.parametrize("timeout,recovered,expected", [
+    (False, False, "ACCEPTED"), (True, False, "UNKNOWN"), (True, True, "ACCEPTED"),
+])
+def test_signed_transaction_and_duplicate(tmp_path, timeout, recovered, expected):
+    cfg = Config(permissions={
+        "read_only": False, "state_file": tmp_path / "operations.sqlite3",
+        "allowed_gateways": ["MOCK"], "trading_accounts": ["sample"],
+        "trading_symbols": ["DEMO.LOCAL"], "max_order_volume": 2, "max_order_notional": 1000,
+    })
+    backend = Backend()
+    service = Transactions(cfg, Queries(backend, cfg))
+    order = Order(gateway="MOCK", account="sample", symbol="DEMO", exchange="LOCAL",
+                  direction="LONG", offset="OPEN", order_type="LIMIT", price="5", volume="1")
+    with pytest.raises(RpcError, match="TRANSACTIONAL_GATEWAY_REQUIRED"):
+        service.prepare("submit", order, actor="alice")
+    backend.transaction = True
+    backend.timeout = timeout
+    backend.recovered = recovered
+    operation = service.prepare("submit", order, actor="alice")
+    request_id = operation["request_id"]
+    assert service.execute(request_id, "submit", actor="alice")["state"] == "AWAITING_APPROVAL"
+    with pytest.raises(RpcError, match="NOT_FOUND"):
+        service.execute(request_id, "submit", actor="other")
+    with pytest.raises(RpcError, match="APPROVAL_REJECTED"):
+        service.approve(request_id, "wrong", backend.key)
+    service.approve(request_id, operation["digest"], backend.key)
+    assert service.execute(request_id, "submit", actor="alice")["state"] == expected
+    assert service.execute(request_id, "submit", actor="alice")["state"] == expected
+    assert backend.calls.count("execute_trading_intent") == 1
+    assert "send_order" not in backend.calls
+    cancellation = service.prepare("cancel", Cancel(
+        gateway="MOCK", account="sample", vt_orderid="MOCK.42"), actor="alice")
+    assert cancellation["state"] == "AWAITING_APPROVAL"
+
+
+def endpoints():
+    with socket.socket() as req, socket.socket() as pub:
+        req.bind(("127.0.0.1", 0))
+        pub.bind(("127.0.0.1", 0))
+        return tuple(f"tcp://127.0.0.1:{sock.getsockname()[1]}" for sock in (req, pub))
+
+
+def test_native_rpc_reconnect_and_stdio(tmp_path):
+    os.environ["LANGUAGE"] = "en_US"
+    req, pub = endpoints()
+    backend = Backend()
+    client = PhaseOneClient(req, 100)
+    with pytest.raises(RpcError, match="RPC_TIMEOUT"):
+        client.call("get_server_status", retry=True)
+    server = RpcServer()
+    server.register(backend.get_server_status)
+    server.register(backend.get_gateway_snapshot)
+    server.start(req, pub)
+    try:
+        assert client.call("get_server_status", retry=True)["instance_id"] == backend.instance
+        config = tmp_path / "client.local.toml"
+        config.write_text(f'[rpc]\nrequest_address="{req}"\n', encoding="utf-8")
+
+        async def call():
+            params = StdioServerParameters(
+                command=sys.executable, args=["-c", "from trading_mcp.server import main;main()", "--config", str(config)],
+            )
+            async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+                await session.initialize()
+                tools = {tool.name: tool for tool in (await session.list_tools()).tools}
+                assert "send_order" not in tools and "cancel_order" not in tools
+                assert tools["get_positions"].annotations.readOnlyHint
+                result = await session.call_tool("get_positions", {"gateway": "MOCK"})
+                assert not result.isError
+                assert result.structuredContent["items"][0]["volume"] == 2
+        asyncio.run(call())
+    finally:
+        server.stop()
+        server.join()
+
+
+AUTH = {
+    "issuer": "https://auth.example.org", "resource": "https://market.example.org/mcp",
+    "audience": "https://market.example.org/mcp", "client_id": "mcp-test",
+    "jwks_url": "https://auth.example.org/jwks.json",
+}
+
+
+def test_real_rs256_verifier_signature_and_claims():
+    private = generate_private_key(public_exponent=65537, key_size=2048)
+    verifier = Verifier(OAuth(**AUTH))
+    verifier.keys = SimpleNamespace(get_signing_keys=lambda refresh=False: [
+        SimpleNamespace(key_id="test", key=private.public_key()),
+    ])
+    claims = {
+        "sub": "operator", "iss": AUTH["issuer"], "aud": AUTH["audience"], "scope": "mcp:read account:read",
+        "client_id": AUTH["client_id"], "iat": int(time.time()), "exp": int(time.time()) + 60,
+    }
+
+    async def check():
+        def signed(values):
+            return jwt.encode(values, private, algorithm="RS256", headers={"kid": "test"})
+        good = await verifier.verify_token(signed(claims))
+        assert good.subject == "operator"
+        for invalid in ({"aud": "elsewhere"}, {"client_id": "another"}, {"exp": 5}, {"iss": "https://elsewhere.example"}):
+            assert await verifier.verify_token(signed(claims | invalid)) is None
+    asyncio.run(check())
+
+
+def test_streamable_http_auth_and_scopes():
+    class Tokens:
+        async def verify_token(self, token):
+            if token != "fixture":
+                return None
+            return AccessToken(token=token, client_id="mcp-test", scopes=["mcp:read", "status:read"], subject="test", resource=AUTH["resource"])
+
+    mcp = create_server(Config(server={"transport": "streamable-http"}, oauth=AUTH), Backend(), Tokens())
+    app = mcp.streamable_http_app()
+
+    async def call():
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=AUTH["resource"].removesuffix("/mcp")) as client:
+                response = await client.get("/.well-known/oauth-protected-resource/mcp")
+                assert response.json()["resource"] == AUTH["resource"]
+                headers = {"Accept": "application/json, text/event-stream"}
+                body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": "get_accounts", "arguments": {}}}
+                assert (await client.post("/mcp", json=body, headers=headers)).status_code == 401
+                headers["Authorization"] = "Bearer fixture"
+                forbidden = await client.post("/mcp", json=body, headers=headers)
+                assert forbidden.json().get("result", {}).get("structuredContent", {}).get("error") == "INSUFFICIENT_SCOPE", forbidden.text
+                body["params"]["name"] = "list_gateways"
+                allowed = await client.post("/mcp", json=body, headers=headers)
+                assert "MOCK" in allowed.json()["result"]["structuredContent"]["gateways"]
+    asyncio.run(call())

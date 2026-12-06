@@ -1,0 +1,20 @@
+[server]
+transport = "streamable-http"
+host = "127.0.0.1"
+port = 8080
+
+[rpc]
+request_address = "tcp://127.0.0.1:4101" # tunnel endpoint to the local-region Trading Server
+language = "zh_CN"
+timezone = "Asia/Shanghai"
+
+[permissions]
+read_only = true
+allowed_gateways = ["CTP_LIVE"]
+
+[oauth]
+issuer = "https://login.example.org"
+resource = "https://domestic.example.org/mcp"
+audience = "https://domestic.example.org/mcp"
+jwks_url = "https://login.example.org/jwks.json"
+client_id = "trading-domestic"

@@ -1,0 +1,105 @@
+import ipaddress
+import os
+from decimal import Decimal
+from pathlib import Path
+import tomllib
+from urllib.parse import urlsplit
+
+from platformdirs import user_config_path, user_state_path
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Server(Strict):
+    name: str = "Trading MCP"
+    transport: str = "stdio"
+    host: str = "127.0.0.1"
+    port: int = Field(default=8080, ge=1, le=65535)
+
+
+class Rpc(Strict):
+    request_address: str = "tcp://127.0.0.1:4101"
+    timeout_ms: int = Field(default=6000, ge=100, le=30000)
+    language: str = "en_US"
+    timezone: str = "UTC"
+
+    @model_validator(mode="after")
+    def local_endpoint(self):
+        address = urlsplit(self.request_address)
+        if (address.scheme != "tcp" or address.hostname not in {"127.0.0.1", "::1"}
+                or not address.port or address.path or address.query or address.fragment
+                or address.username is not None):
+            raise ValueError("RPC requires a loopback endpoint; use a tunnel for remote nodes")
+        return self
+
+
+class OAuth(Strict):
+    issuer: str
+    audience: str
+    resource: str
+    jwks_url: str
+    client_id: str
+    access_scope: str = "mcp:read"
+
+    @model_validator(mode="after")
+    def https_urls(self):
+        for value in (self.issuer, self.resource, self.jwks_url):
+            url = urlsplit(value)
+            if url.scheme != "https" or not url.hostname or url.username or url.fragment or url.query:
+                raise ValueError("OAuth endpoint URLs must be HTTPS URLs")
+        if not self.audience or not self.client_id or not self.access_scope:
+            raise ValueError("OAuth audience, client and access scope are required")
+        return self
+
+
+class Permissions(Strict):
+    read_only: bool = True
+    allowed_gateways: list[str] = Field(default_factory=list)
+    subscribe: bool = False
+    trading_accounts: list[str] = Field(default_factory=list)
+    trading_symbols: list[str] = Field(default_factory=list)
+    max_order_volume: Decimal = Field(default=Decimal("0"), ge=0, allow_inf_nan=False)
+    max_order_notional: Decimal = Field(default=Decimal("0"), ge=0, allow_inf_nan=False)
+    state_file: Path = Field(default_factory=lambda: user_state_path("trading-mcp") / "operations.sqlite3")
+
+    @model_validator(mode="after")
+    def trading_policy(self):
+        if not self.read_only and not (
+            self.allowed_gateways and self.trading_accounts and self.trading_symbols
+            and self.max_order_volume > 0 and self.max_order_notional > 0
+        ):
+            raise ValueError("Trading mode requires explicit allowlists and positive limits")
+        return self
+
+
+class Config(Strict):
+    server: Server = Field(default_factory=Server)
+    rpc: Rpc = Field(default_factory=Rpc)
+    permissions: Permissions = Field(default_factory=Permissions)
+    oauth: OAuth | None = None
+
+    @model_validator(mode="after")
+    def transport(self):
+        if self.server.transport not in {"stdio", "streamable-http"}:
+            raise ValueError("Unsupported MCP transport")
+        if self.server.transport == "streamable-http":
+            if not ipaddress.ip_address(self.server.host).is_loopback or self.oauth is None:
+                raise ValueError("HTTP requires loopback binding and OAuth")
+        return self
+
+
+def load(path: Path | None = None) -> Config:
+    env_path = os.environ.get("TRADING_MCP_CONFIG")
+    path = path or (Path(env_path) if env_path else None)
+    default = user_config_path("trading-mcp") / "config.toml"
+    if path or default.is_file():
+        with (path or default).open("rb") as source:
+            data = tomllib.load(source)
+    else:
+        data = {}
+    if endpoint := os.environ.get("TRADING_MCP_RPC_ADDRESS"):
+        data.setdefault("rpc", {})["request_address"] = endpoint
+    return Config.model_validate(data)

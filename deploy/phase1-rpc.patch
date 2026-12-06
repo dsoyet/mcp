@@ -1,0 +1,20 @@
+diff --git a/src/trading_server/rpc.py b/src/trading_server/rpc.py
+index e77d8ba..cc2e049 100644
+--- a/src/trading_server/rpc.py
++++ b/src/trading_server/rpc.py
+@@ -48,6 +48,15 @@ class CentralRpcEngine(RpcEngine):
+         self.server.register(self.connect_gateway)
+         self.server.register(self.wake_clients)
+         self.server.register(self.pub_probe)
++        runtime = self.main_engine.runtime
++        if "transactional_rpc" in runtime.cfg:
++            from trading_mcp.phase1_guard import TradingGuard
++
++            TradingGuard(
++                self.main_engine,
++                runtime.cfg["transactional_rpc"],
++                runtime.root / "mcp-trading-operations.sqlite3",
++            ).install(self.server)
+ 
+     def load_setting(self):
+         # The shared server config is authoritative; never inherit wildcard defaults.
