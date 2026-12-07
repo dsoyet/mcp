@@ -23,6 +23,7 @@ class Server(Strict):
 
 class Rpc(Strict):
     request_address: str = "tcp://127.0.0.1:4101"
+    trusted_private_endpoint: bool = False
     timeout_ms: int = Field(default=6000, ge=100, le=30000)
     language: str = "en_US"
     timezone: str = "UTC"
@@ -30,10 +31,15 @@ class Rpc(Strict):
     @model_validator(mode="after")
     def local_endpoint(self):
         address = urlsplit(self.request_address)
-        if (address.scheme != "tcp" or address.hostname not in {"127.0.0.1", "::1"}
-                or not address.port or address.path or address.query or address.fragment
-                or address.username is not None):
-            raise ValueError("RPC requires a loopback endpoint; use a tunnel for remote nodes")
+        host = ipaddress.ip_address(address.hostname or "")
+        private = isinstance(host, ipaddress.IPv4Address) and any(
+            host in ipaddress.IPv4Network(network)
+            for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+        )
+        if (address.scheme != "tcp" or not address.port or address.path
+                or address.query or address.fragment or address.username is not None
+                or not (host.is_loopback or (self.trusted_private_endpoint and private))):
+            raise ValueError("RPC requires loopback or an explicitly trusted private IPv4 endpoint")
         return self
 
 
