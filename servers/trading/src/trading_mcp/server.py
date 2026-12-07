@@ -114,13 +114,13 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
     @app.tool(annotations=READ, structured_output=True)
     async def get_accounts(gateway: str | None = None, account: str | None = None,
                            limit: Limit = 50, cursor: str | None = None) -> dict[str, Any]:
-        """Read cached account values; filter by source account or vn.py account ID."""
+        """Read live or last synchronized account values. Cached values are historical and cannot confirm funds available now. Unavailable means no trusted data."""
         return await dispatch(("account:read",), query.view, "accounts", gateway, account, limit=limit, token=cursor)
 
     @app.tool(annotations=READ, structured_output=True)
     async def get_positions(gateway: str | None = None, account: str | None = None, contract: str | None = None,
                             limit: Limit = 50, cursor: str | None = None) -> dict[str, Any]:
-        """Read cached positions. Contract is the native vt_symbol."""
+        """Read live or last synchronized positions. Zero means empty only for a complete result. Cached positions cannot establish current exposure. Contract is the native vt_symbol."""
         return await dispatch(("position:read",), query.view, "positions", gateway, account, contract, limit=limit, token=cursor)
 
     @app.tool(annotations=READ, structured_output=True)

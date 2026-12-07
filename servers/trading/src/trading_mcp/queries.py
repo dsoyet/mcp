@@ -22,6 +22,11 @@ IDS = {
     "active_orders": "vt_orderid", "trades": "vt_tradeid", "contracts": "vt_symbol",
     "ticks": "vt_symbol",
 }
+POSITION_TABLES = {"accounts", "positions"}
+
+
+def value(item, key, default=None):
+    return item.get(key, default) if isinstance(item, dict) else getattr(item, key, default)
 
 
 def error(code):
@@ -66,6 +71,7 @@ class Queries:
         return {
             "instance_id": raw["instance_id"], "recorded_at": raw.get("recorded_at"),
             "readonly": raw.get("readonly"), "rpc_active": raw.get("rpc_active"),
+            "oms_snapshot_store": (raw.get("oms_snapshots") or {}).get("state"),
             "gateways": {gateway: rows[gateway]} if gateway else rows,
         }
 
@@ -89,13 +95,21 @@ class Queries:
              search=None, identity=None, limit=50, token=None):
         state, snaps, failures = self.snapshots(gateway)
         rows, observed = [], {}
+        has_data_sources = table in POSITION_TABLES and (
+            state.get("oms_snapshot_store") is not None
+            or any(table in snap.get("account_positions", {}) for snap in snaps.values())
+        )
         if failures and not snaps:
             raise RpcError(next(iter(failures.values())))
         for name, snap in snaps.items():
             status = snap["status"]
-            values = snap.get(table, [])
+            evidence = snap.get("account_positions", {}).get(table) if has_data_sources else None
+            if has_data_sources and evidence is None:
+                evidence = {"state": "unavailable", "gateway_status": status.get("state"),
+                            "sync_complete": False, "items": []}
+            values = evidence["items"] if evidence is not None else snap.get(table, [])
             if account is not None and values and not any(
-                getattr(item, "source_account", None) or getattr(item, "vt_accountid", None)
+                value(item, "source_account") or value(item, "vt_accountid")
                 for item in values
             ):
                 failures[name] = "ACCOUNT_FILTER_UNAVAILABLE"
@@ -106,36 +120,47 @@ class Queries:
                 "initialized": bool(status.get(TABLES[table])),
                 "observed_at": status.get(f"{TABLES[table]}_at") or status.get("updated_at"),
             }
+            if evidence is not None:
+                observed[name].update({key: val for key, val in evidence.items() if key != "items"})
+                observed[name]["initialized"] = evidence["sync_complete"]
+                observed[name]["observed_at"] = evidence.get("data_at")
+                observed[name]["record_count"] = len(values)
             for item in values:
-                if item.gateway_name != name:
+                if value(item, "gateway_name") != name:
                     continue
                 if account is not None and account not in (
-                    getattr(item, "source_account", None), getattr(item, "vt_accountid", None)
+                    value(item, "source_account"), value(item, "vt_accountid")
                 ):
                     continue
-                if contract is not None and getattr(item, "vt_symbol", None) not in (
+                if contract is not None and value(item, "vt_symbol") not in (
                     contract if isinstance(contract, list) else [contract]
                 ):
                     continue
                 if exchange is not None and exchange not in (
-                    getattr(getattr(item, "exchange", None), "name", None),
-                    getattr(getattr(item, "exchange", None), "value", None),
+                    value(value(item, "exchange"), "name"), value(value(item, "exchange"), "value"),
                 ):
                     continue
                 if search and search.casefold() not in (
-                    f"{getattr(item, 'vt_symbol', '')} {getattr(item, 'name', '')}".casefold()
+                    f"{value(item, 'vt_symbol', '')} {value(item, 'name', '')}".casefold()
                 ):
                     continue
-                if identity is not None and getattr(item, IDS[table], None) != identity:
+                if identity is not None and value(item, IDS[table]) != identity:
                     continue
                 rows.append(item)
-        rows.sort(key=lambda item: (item.gateway_name, getattr(item, IDS[table], "")))
-        fingerprint = hashlib.sha256(json.dumps([
+        rows.sort(key=lambda item: (value(item, "gateway_name"), value(item, IDS[table], "")))
+        fingerprint_parts = [
             state["instance_id"], table, list(observed), gateway, account, contract, exchange, search, identity,
-        ]).encode()).hexdigest()
+        ]
+        if table in POSITION_TABLES:
+            # Reject a continuation if the result changed; never page through a
+            # mixture of two account/position snapshots.
+            fingerprint_parts.extend((serialize(rows), failures, {
+                name: (data.get("state"), data.get("initialized")) for name, data in observed.items()
+            }))
+        fingerprint = hashlib.sha256(json.dumps(fingerprint_parts, sort_keys=True).encode()).hexdigest()
         result = page(rows, limit, token, fingerprint)
         result["items"] = [serialize(item) for item in result["items"]]
-        return {
+        response = {
             "ok": True, "source": "oms_cache", "instance_id": state["instance_id"],
             "recorded_at": state["recorded_at"], "gateways": observed, "failures": failures,
             "data_state": (
@@ -145,21 +170,36 @@ class Queries:
                 else "not_synchronized"
             ), **result,
         }
+        if has_data_sources:
+            states = {data["state"] for data in observed.values()}
+            response.update(
+                source="oms_snapshot_view",
+                data_state="partial" if failures else next(iter(states)) if len(states) == 1 else "mixed",
+            )
+            if gateway in observed:
+                response.update({key: observed[gateway].get(key) for key in (
+                    "gateway_status", "sync_complete", "data_at", "snapshot_at", "snapshot_age_seconds", "trading_day",
+                )})
+        return response
 
     def gateway_snapshot(self, gateway, limit=10):
         state, snaps, failures = self.snapshots(gateway)
         if failures:
             raise RpcError(failures[gateway])
         snapshot = snaps[gateway]
+        account_positions = snapshot.get("account_positions", {})
         return serialize({
             "ok": True, "source": "oms_cache", "instance_id": state["instance_id"],
             "sequence": snapshot.get("sequence"), "status": snapshot["status"],
             "tables": {
                 name: {
-                    "total": len(snapshot.get(name, [])), "initialized": bool(snapshot["status"].get(flag)),
-                    "items": snapshot.get(name, [])[:limit],
+                    "total": len(rows), "initialized": bool(evidence.get("sync_complete", snapshot["status"].get(flag))),
+                    "items": rows[:limit],
+                    **{key: value for key, value in evidence.items() if key != "items"},
                 }
                 for name, flag in TABLES.items()
+                for evidence in [account_positions.get(name, {})]
+                for rows in [evidence.get("items", snapshot.get(name, []))]
             },
         })
 
