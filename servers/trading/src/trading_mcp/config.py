@@ -93,6 +93,8 @@ class Config(Strict):
     market_wait_seconds: float = Field(default=4, ge=0.1, le=10)
     market_stale_seconds: int = Field(default=60, ge=1, le=86400)
     oauth: OAuth | None = None
+    order_socket: Path | None = None
+    order_gateway: str | None = None
 
     @model_validator(mode="after")
     def transport(self):
@@ -101,6 +103,12 @@ class Config(Strict):
         if self.server.transport == "streamable-http":
             if not ipaddress.ip_address(self.server.host).is_loopback or self.oauth is None:
                 raise ValueError("HTTP requires loopback binding and OAuth")
+        if self.order_socket is not None and (
+            not self.order_socket.is_absolute() or self.server.transport != "streamable-http"
+            or not self.order_gateway or self.order_gateway not in self.permissions.allowed_gateways
+            or not self.permissions.read_only
+        ):
+            raise ValueError("Order RPC requires HTTP OAuth, an allowed gateway, and legacy mutations disabled")
         return self
 
 

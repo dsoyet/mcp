@@ -354,3 +354,44 @@ def test_streamable_http_auth_and_scopes():
                 allowed = await client.post("/mcp", json=body, headers=headers)
                 assert "MOCK" in allowed.json()["result"]["structuredContent"]["gateways"]
     asyncio.run(call())
+
+
+def test_phase3_scopes_control_order_tools(tmp_path, monkeypatch):
+    from trading_mcp.order_rpc import OrderClient
+
+    calls = []
+
+    def observe(_client, action, order, token, approval):
+        calls.append((action, token.subject, order.account))
+        return {"ok": True, "can_submit": False}
+
+    monkeypatch.setattr(OrderClient, "call", observe)
+
+    class Tokens:
+        async def verify_token(self, token):
+            scopes = ["mcp:read"] + (["trading:preview"] if token == "preview" else [])
+            return AccessToken(token=token, client_id="mcp-test", scopes=scopes, subject="test", resource=AUTH["resource"])
+
+    mcp = create_server(Config(server={"transport": "streamable-http"}, oauth=AUTH,
+                               permissions={"allowed_gateways": ["MOCK"]}, order_gateway="MOCK",
+                               order_socket=tmp_path / "orders.sock"), Backend(), Tokens())
+    order = dict(gateway="MOCK", account="fixture", vt_symbol="DEMO.LOCAL", direction="LONG",
+                 offset="OPEN", order_type="LIMIT", price="100", volume="1", time_in_force="GTC",
+                 post_only=False, reduce_only=False, client_order_id="test-intent")
+    app = mcp.streamable_http_app()
+
+    async def check():
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://market.example.org") as client:
+                async def request(name, token, arguments):
+                    result = await client.post("/mcp", headers={"Accept": "application/json, text/event-stream",
+                                                               "Authorization": "Bearer " + token},
+                                               json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                                     "params": {"name": name, "arguments": arguments}})
+                    return result.json()["result"]["structuredContent"]
+                assert (await request("preview_order", "readonly", {"order": order}))["error"] == "INSUFFICIENT_SCOPE"
+                assert (await request("preview_order", "preview", {"order": order}))["ok"]
+                assert (await request("send_order", "preview", {"order": order, "approval": {"expires": 1, "signature": "x"*88}}))["error"] == "INSUFFICIENT_SCOPE"
+
+    asyncio.run(check())
+    assert calls == [("preview", "test", "fixture")]

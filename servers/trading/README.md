@@ -26,6 +26,17 @@ Set `rpc.language` to match Phase 1, including its locale for enum pickles. MCP 
 
 ## Transaction lifecycle
 
-Read-only mode omits transaction tools. The guarded workflow requires an explicitly configured Gateway, account and symbol allowlist and positive order limits. Use the [Phase 1 compatibility patch and transaction protocol](../../docs/transaction-protocol.md) on a compatible backend. An unpatched Phase 1 is rejected before execution.
+The authenticated Portfolio order RPC is enabled with `order_socket` and
+`order_gateway` on the HTTP OAuth deployment. The scoped tools are
+`get_trading_permissions`, `preview_order`, `send_order` and `cancel_order`.
+Choose the gateway and account explicitly. Price and volume must be decimal
+strings and Post Only and Reduce Only must be supplied explicitly. Preview
+requires `trading:preview`. Mutation tools also require the corresponding
+`trading:submit` or `trading:cancel` grant and independent operator approval.
+An `UNKNOWN` result must be reconciled under the same `client_order_id`.
+The capability response describes venue support. Use `get_trading_permissions`
+to inspect effective authorization before preparing an intent.
+
+Deployments without an order socket can opt into the older [Phase 1 approval workflow](../../docs/transaction-protocol.md). The legacy read-only setting disables that workflow.
 
 An operator uses `trading-mcp --config CONFIG show REQUEST_ID` to inspect the exact intent, then `trading-mcp --config CONFIG approve REQUEST_ID --digest DIGEST --signing-key FILE`. Run these through the operator account with authorized access to the private state database and Ed25519 signing key. The key is not configured in MCP or delivered by an MCP tool. A request times out as UNKNOWN and is not submitted automatically again. ACCEPTED means the backend received the request, not that an order filled.

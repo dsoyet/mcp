@@ -16,6 +16,7 @@ from starlette.responses import JSONResponse
 
 from .auth import Verifier, auth_settings
 from .config import Config, load
+from .order_rpc import Approval, CancelIntent, Label, OrderClient, OrderIntent, Venue
 from .queries import Limit, Queries, error
 from .rpc_client import PhaseOneClient, RpcError
 from .transactions import Order, Cancel, Transactions, operator
@@ -38,6 +39,7 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
         rpc = PhaseOneClient(config.rpc.request_address, config.rpc.timeout_ms)
     query = Queries(rpc, config)
     trading = Transactions(config, query) if not config.permissions.read_only else None
+    orders = OrderClient(config.order_socket) if config.order_socket is not None else None
     oauth = {}
     if http:
         authority = urlsplit(config.oauth.resource).netloc
@@ -101,7 +103,16 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
     @app.tool(annotations=READ, structured_output=True)
     async def get_gateway_capabilities(gateway: str) -> dict[str, Any]:
         """Return available capability evidence; history may vary by contract."""
-        return await dispatch(("status:read", "market:read"), query.capabilities, gateway)
+        result = await dispatch(("status:read", "market:read"), query.capabilities, gateway)
+        if orders is not None and result.get("ok"):
+            supported = gateway == config.order_gateway
+            result["orders"] = {
+                "supported": supported, "operator_approval_required": supported,
+                "order_types": ["LIMIT"] if supported else [], "post_only": supported,
+                "reduce_only": "one_way_mode" if supported else False,
+                "effective_permissions_tool": "get_trading_permissions" if supported else None,
+            }
+        return result
 
     @app.tool(annotations=READ, structured_output=True)
     async def get_gateway_snapshot(gateway: str, limit_per_table: Limit = 10) -> dict[str, Any]:
@@ -217,7 +228,41 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
             """Persistently track a contract for future fill reconciliation. Requires explicit server policy."""
             return await dispatch(("order:read",), query.track_trade_history, gateway, vt_symbol)
 
-    if trading is not None:
+    if orders is not None:
+        async def order_action(action, intent, approval=None):
+            token = get_access_token()
+            if token is None or not token.subject:
+                return error("AUTHENTICATED_SUBJECT_REQUIRED")
+            if action != "permissions" and "trading:" + action not in token.scopes:
+                return error("INSUFFICIENT_SCOPE")
+            if intent.gateway != config.order_gateway:
+                return error("GATEWAY_NOT_CONFIGURED_OR_ALLOWED")
+            try:
+                return await asyncio.to_thread(orders.call, action, intent, token, approval)
+            except RpcError as exc:
+                return error(exc.code)
+
+        @app.tool(annotations=READ, structured_output=True)
+        async def get_trading_permissions(gateway: Label, account: Label) -> dict[str, Any]:
+            """Read effective operations and limits for the authenticated caller and specified account."""
+            return await order_action("permissions", Venue(gateway=gateway, account=account))
+
+        @app.tool(annotations=READ, structured_output=True)
+        async def preview_order(order: OrderIntent) -> dict[str, Any]:
+            """Validate exact limit order parameters locally. Never submits an exchange order."""
+            return await order_action("preview", order)
+
+        @app.tool(annotations=TRADE, structured_output=True)
+        async def send_order(order: OrderIntent, approval: Approval) -> dict[str, Any]:
+            """Submit a real limit order with independent operator approval. It can execute and incur fees. Preserve client_order_id when checking an uncertain result."""
+            return await order_action("submit", order, approval)
+
+        @app.tool(annotations=TRADE, structured_output=True)
+        async def cancel_order(order: CancelIntent, approval: Approval) -> dict[str, Any]:
+            """Request cancellation of a real active order with independent approval. Fills can occur before the exchange confirms cancellation."""
+            return await order_action("cancel", order, approval)
+
+    elif trading is not None:
         @app.tool(annotations=SUBSCRIBE, structured_output=True)
         async def preview_order(order: Order) -> dict[str, Any]:
             """Prepare an order intent for independent operator approval. This never submits an order."""
