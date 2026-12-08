@@ -388,10 +388,13 @@ def test_phase3_scopes_control_order_tools(tmp_path, monkeypatch):
                                                                "Authorization": "Bearer " + token},
                                                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                                      "params": {"name": name, "arguments": arguments}})
-                    return result.json()["result"]["structuredContent"]
-                assert (await request("preview_order", "readonly", {"order": order}))["error"] == "INSUFFICIENT_SCOPE"
-                assert (await request("preview_order", "preview", {"order": order}))["ok"]
-                assert (await request("send_order", "preview", {"order": order, "approval": {"expires": 1, "signature": "x"*88}}))["error"] == "INSUFFICIENT_SCOPE"
+                    return result.json()["result"]
+                denied = await request("preview_order", "readonly", {"order": order})
+                assert denied["structuredContent"]["error"] == "INSUFFICIENT_SCOPE"
+                assert 'scope="mcp:read trading:preview"' in denied["_meta"]["mcp/www_authenticate"][0]
+                assert (await request("preview_order", "preview", {"order": order}))["structuredContent"]["ok"]
+                send = await request("send_order", "preview", {"order": order, "approval": {"expires": 1, "signature": "x"*88}})
+                assert send["structuredContent"]["error"] == "INSUFFICIENT_SCOPE"
 
     asyncio.run(check())
     assert calls == [("preview", "test", "fixture")]

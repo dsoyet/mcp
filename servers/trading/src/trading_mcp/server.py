@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import Field
 from starlette.responses import JSONResponse
 
@@ -229,6 +229,8 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
             return await dispatch(("order:read",), query.track_trade_history, gateway, vt_symbol)
 
     if orders is not None:
+        preview_scopes = [config.oauth.access_scope, "trading:preview"]
+
         async def order_action(action, intent, approval=None):
             token = get_access_token()
             if token is None or not token.subject:
@@ -247,10 +249,21 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
             """Read effective operations and limits for the authenticated caller and specified account."""
             return await order_action("permissions", Venue(gateway=gateway, account=account))
 
-        @app.tool(annotations=READ, structured_output=True)
-        async def preview_order(order: OrderIntent) -> dict[str, Any]:
+        @app.tool(annotations=READ, meta={"securitySchemes": [{"type": "oauth2", "scopes": preview_scopes}]})
+        async def preview_order(order: OrderIntent) -> CallToolResult:
             """Validate exact limit order parameters locally. Never submits an exchange order."""
-            return await order_action("preview", order)
+            result = await order_action("preview", order)
+            meta = None
+            content = []
+            if result.get("error") == "INSUFFICIENT_SCOPE":
+                resource = urlsplit(config.oauth.resource)
+                metadata = f"{resource.scheme}://{resource.netloc}/.well-known/oauth-protected-resource{resource.path}"
+                meta = {"mcp/www_authenticate": [
+                    f'Bearer resource_metadata="{metadata}", scope="{" ".join(preview_scopes)}", '
+                    'error="insufficient_scope", error_description="Authorize trading preview"'
+                ]}
+                content = [TextContent(type="text", text="Authorize trading preview to continue.")]
+            return CallToolResult(content=content, structuredContent=result, isError=not result.get("ok"), _meta=meta)
 
         @app.tool(annotations=TRADE, structured_output=True)
         async def send_order(order: OrderIntent, approval: Approval) -> dict[str, Any]:
