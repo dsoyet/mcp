@@ -342,6 +342,7 @@ class Queries:
             raise RpcError(failures[gateway])
         snapshot = snapshots[gateway]
         status = snapshot["status"]
+        capability = self.income_capability(gateway)
         return {
             "ok": True, "gateway": gateway, "state": status["state"], "kind": status["kind"],
             "history": (
@@ -350,5 +351,25 @@ class Queries:
             ),
             "market_subscription": "rpc_supported",
             "orders": "requires_verified_transactional_rpc",
+            "income_history": capability,
             "source": "phase1_status_and_contract_metadata",
         }
+
+    def income_capability(self, gateway):
+        try:
+            return self.rpc.call("get_income_capability", gateway, retry=True)
+        except RpcError as exc:
+            if exc.code != "RPC_METHOD_UNAVAILABLE":
+                raise
+            return {"supported": False, "persistent": False, "supported_income_types": []}
+
+    def income(self, gateway, account, contract, income_type, asset, start, end,
+               limit=None, cursor=None, group_by=None, *, summary=False):
+        self.status(gateway)
+        if not self.income_capability(gateway)["supported"]:
+            return {"ok": False, "error": "INCOME_UNSUPPORTED", "gateway": gateway}
+        filters = {"account": account, "contract": contract, "income_type": income_type, "asset": asset,
+                   "start": start, "end": end}
+        if summary:
+            return self.rpc.call("get_income_summary", gateway, filters, group_by, retry=True)
+        return self.rpc.call("get_income_history", gateway, filters | {"limit": limit, "cursor": cursor}, retry=True)

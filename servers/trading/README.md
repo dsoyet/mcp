@@ -6,6 +6,7 @@ This is a Phase 1 RPC client. The Trading Server owns gateways, account credenti
 | --- | --- |
 | Status | get_server_status, list_gateways, get_gateway_status, get_gateway_snapshot, get_gateway_capabilities |
 | Accounts and activity | get_accounts, get_positions, get_orders, get_active_orders, get_order, get_trades |
+| [Account income](INCOME-HISTORY.md) | get_income_history, get_income_summary |
 | Instruments and quotes | get_contracts, get_contract, search_contracts, get_tick, get_ticks, get_bars |
 | Bounded market resources | subscribe_market_data, release_market_data |
 | Opt-in persistent history tracking | track_trade_history |

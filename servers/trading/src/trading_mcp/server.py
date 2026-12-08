@@ -118,6 +118,26 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
         return await dispatch(("account:read",), query.view, "accounts", gateway, account, limit=limit, token=cursor)
 
     @app.tool(annotations=READ, structured_output=True)
+    async def get_income_history(
+        gateway: str, account: str | None = None, contract: str | None = None,
+        income_type: str | None = None, asset: str | None = None, start: str | None = None,
+        end: str | None = None, limit: Limit = 100, cursor: str | None = None,
+    ) -> dict[str, Any]:
+        """Read exchange ledger entries, default 24h. Use ISO 8601 with offsets (end exclusive) and vt_symbol. Check coverage; an incomplete query can queue backfill."""
+        return await dispatch(("account:read",), query.income, gateway, account, contract, income_type,
+                              asset, start, end, limit, cursor)
+
+    @app.tool(annotations=READ, structured_output=True)
+    async def get_income_summary(
+        gateway: str, account: str | None = None, contract: str | None = None,
+        income_type: str | None = None, asset: str | None = None, start: str | None = None,
+        end: str | None = None, group_by: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Aggregate exchange ledger rows over the range by contract, income_type, asset, account, or gateway. Net realized trading income sums funding, realized PnL and commission per asset. Check coverage."""
+        return await dispatch(("account:read",), query.income, gateway, account, contract, income_type,
+                              asset, start, end, group_by=group_by, summary=True)
+
+    @app.tool(annotations=READ, structured_output=True)
     async def get_positions(gateway: str | None = None, account: str | None = None, contract: str | None = None,
                             limit: Limit = 50, cursor: str | None = None) -> dict[str, Any]:
         """Read live or last synchronized positions. Zero means empty only for a complete result. Cached positions cannot establish current exposure. Contract is the native vt_symbol."""
