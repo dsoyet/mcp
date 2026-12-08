@@ -130,23 +130,29 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
 
     @app.tool(annotations=READ, structured_output=True)
     async def get_income_history(
-        gateway: str, account: str | None = None, contract: str | None = None,
+        gateway: str | None = None, account: str | None = None, contract: str | None = None,
         income_type: str | None = None, asset: str | None = None, start: str | None = None,
         end: str | None = None, limit: Limit = 100, cursor: str | None = None,
+        gateways: list[str] | None = None, product_type: str | None = None,
+        product_id: str | None = None, original_income_type: str | None = None,
     ) -> dict[str, Any]:
-        """Read exchange ledger entries, default 24h. Use ISO 8601 with offsets (end exclusive) and vt_symbol. Check coverage; an incomplete query can queue backfill."""
+        """Read exchange ledger entries for gateway or gateways, default 24h. Use offset ISO 8601, end exclusive. For BFUSD payouts use product_type=BFUSD and income_type=EARN_REWARD. Check per-source coverage."""
         return await dispatch(("account:read",), query.income, gateway, account, contract, income_type,
-                              asset, start, end, limit, cursor)
+                              asset, start, end, limit, cursor, gateways=gateways, product_type=product_type,
+                              product_id=product_id, original_income_type=original_income_type)
 
     @app.tool(annotations=READ, structured_output=True)
     async def get_income_summary(
-        gateway: str, account: str | None = None, contract: str | None = None,
+        gateway: str | None = None, account: str | None = None, contract: str | None = None,
         income_type: str | None = None, asset: str | None = None, start: str | None = None,
         end: str | None = None, group_by: list[str] | None = None,
+        gateways: list[str] | None = None, product_type: str | None = None,
+        product_id: str | None = None, original_income_type: str | None = None,
     ) -> dict[str, Any]:
-        """Aggregate exchange ledger rows over the range by contract, income_type, asset, account, or gateway. Net realized trading income sums funding, realized PnL and commission per asset. Check coverage."""
+        """Aggregate exchange ledger rows for gateway or gateways, split by original asset. Group by gateway, account, contract, income_type, original_income_type, asset, product_type, or product_id. Trading, Earn and interest income are separate. Transfers are excluded from net income. Check per-source coverage."""
         return await dispatch(("account:read",), query.income, gateway, account, contract, income_type,
-                              asset, start, end, group_by=group_by, summary=True)
+                              asset, start, end, group_by=group_by, summary=True, gateways=gateways,
+                              product_type=product_type, product_id=product_id, original_income_type=original_income_type)
 
     @app.tool(annotations=READ, structured_output=True)
     async def get_positions(gateway: str | None = None, account: str | None = None, contract: str | None = None,

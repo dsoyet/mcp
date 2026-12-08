@@ -364,12 +364,21 @@ class Queries:
             return {"supported": False, "persistent": False, "supported_income_types": []}
 
     def income(self, gateway, account, contract, income_type, asset, start, end,
-               limit=None, cursor=None, group_by=None, *, summary=False):
-        self.status(gateway)
-        if not self.income_capability(gateway)["supported"]:
+               limit=None, cursor=None, group_by=None, *, summary=False, gateways=None,
+               product_type=None, product_id=None, original_income_type=None):
+        if (gateway is None) == (gateways is None) or gateways is not None and (
+            not 1 <= len(gateways) <= 8 or len(set(gateways)) != len(gateways)
+        ):
+            return {"ok": False, "error": "INVALID_INCOME_GATEWAYS"}
+        for name in gateways if gateways is not None else [gateway]:
+            self.status(name)
+        if gateway is not None and not self.income_capability(gateway)["supported"]:
             return {"ok": False, "error": "INCOME_UNSUPPORTED", "gateway": gateway}
         filters = {"account": account, "contract": contract, "income_type": income_type, "asset": asset,
                    "start": start, "end": end}
+        filters.update({key: value for key, value in (("product_type", product_type), ("product_id", product_id),
+                                                     ("original_income_type", original_income_type)) if value is not None})
+        target = gateway if gateway is not None else gateways
         if summary:
-            return self.rpc.call("get_income_summary", gateway, filters, group_by, retry=True)
-        return self.rpc.call("get_income_history", gateway, filters | {"limit": limit, "cursor": cursor}, retry=True)
+            return self.rpc.call("get_income_summary", target, filters, group_by, retry=True)
+        return self.rpc.call("get_income_history", target, filters | {"limit": limit, "cursor": cursor}, retry=True)

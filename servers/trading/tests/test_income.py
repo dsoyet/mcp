@@ -1,5 +1,7 @@
 from trading_mcp.config import Config
 from trading_mcp.queries import Queries
+from trading_mcp.rpc_client import RpcError
+import pytest
 
 
 class Backend:
@@ -24,3 +26,16 @@ def test_income_tools_delegate_filters_and_reject_unsupported_gateway():
     name, args = backend.calls[-1]
     assert name == "get_income_summary" and args[-1] == ["contract"]
     assert args[1]["income_type"] == "FUNDING_FEE"
+
+
+def test_multi_gateway_checks_every_gateway_before_query():
+    backend = Backend()
+    params = (None, None, None, None, None, None, None)
+    query = Queries(backend, Config(permissions={"allowed_gateways": ["PAPI"]}))
+    with pytest.raises(RpcError, match="GATEWAY_NOT_CONFIGURED_OR_ALLOWED"):
+        query.income(*params, gateways=["PAPI", "SPOT"], product_type="BFUSD", summary=True)
+    assert not any(name == "get_income_summary" for name, _ in backend.calls)
+    query = Queries(backend, Config())
+    assert query.income(*params, gateways=["PAPI", "SPOT"], product_type="BFUSD", summary=True)["ok"]
+    assert backend.calls[-1][1][0] == ["PAPI", "SPOT"]
+    assert backend.calls[-1][1][1]["product_type"] == "BFUSD"
