@@ -343,7 +343,7 @@ class Queries:
         snapshot = snapshots[gateway]
         status = snapshot["status"]
         capability = self.income_capability(gateway)
-        return {
+        result = {
             "ok": True, "gateway": gateway, "state": status["state"], "kind": status["kind"],
             "history": (
                 "advertised_by_contract" if any(item.history_data for item in snapshot.get("contracts", []))
@@ -354,6 +354,27 @@ class Queries:
             "income_history": capability,
             "source": "phase1_status_and_contract_metadata",
         }
+        if status["kind"] == "qmt":
+            result["orders"] = self.rpc.call("get_gateway_capabilities", gateway, retry=True)
+        return result
+
+    def qmt_preview(self, action, order):
+        status = self.status(order.gateway)
+        if not status.get("ok", True):
+            raise RpcError(status.get("error", "QMT_GATEWAY_UNAVAILABLE"))
+        result = self.rpc.call("preview_qmt_intent", action, order.model_dump(mode="json"), retry=True)
+        if not result.get("valid"):
+            raise RpcError(result.get("error", "QMT_PREVIEW_REJECTED"))
+        return {**result, "ok": True, "can_submit": False}
+
+    def qmt_read_only_permissions(self, gateway, account):
+        capability = self.capabilities(gateway)
+        if capability["kind"] != "qmt":
+            raise RpcError("GATEWAY_NOT_CONFIGURED_OR_ALLOWED")
+        preview = self.rpc.call("preview_qmt_intent", "permissions", {"gateway": gateway, "account": account}, retry=True)
+        return {"ok": True, "gateway": gateway, "account": account,
+                "actions": {"preview": preview.get("valid") is True, "submit": False, "cancel": False},
+                "operator_approval_required": True, "capabilities": capability["orders"]}
 
     def income_capability(self, gateway):
         try:

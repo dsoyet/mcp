@@ -112,6 +112,8 @@ class TradingGuard:
         size = Decimal(str(contract.size))
         if size <= 0 or intent.price * intent.volume * size > venue.max_order_notional:
             raise PermissionError("ORDER_NOTIONAL_LIMIT")
+        if entry.get("kind") == "qmt":
+            gate.prepare_order(request)
         return intent.gateway, request
 
     def preview_trading_intent(self, action, payload):
@@ -126,7 +128,26 @@ class TradingGuard:
             result = db.execute("SELECT message,result FROM operations WHERE id=?", (request_id,)).fetchone()
         if result is None or json.loads(result[0])[2] != actor:
             return {"state": "UNKNOWN"}
-        return json.loads(result[1])
+        outcome = json.loads(result[1])
+        if outcome.get("state") != "UNKNOWN":
+            return outcome
+        _, _, _, action, payload, _ = json.loads(result[0])
+        gate = self.main.gateways.get(payload["gateway"])
+        if gate is None or not hasattr(gate, "reconcile_intent"):
+            return outcome
+        identity = "cq" + request_id[:20] if action == "submit" else payload["vt_orderid"].split(".", 1)[1]
+        evidence = gate.reconcile_intent(identity, action)
+        if evidence is None:
+            return outcome
+        state, order_id = evidence
+        if state == "REJECTED" and action == "submit" or action == "cancel" and state != "CANCELLED":
+            outcome = {"state": "REJECTED", "code": "BROKER_RECONCILIATION", "vt_orderid": order_id}
+        else:
+            outcome = {"state": "ACCEPTED", "vt_orderid": order_id}
+        with closing(self.db()) as db, db:
+            db.execute("UPDATE operations SET state=?,result=? WHERE id=? AND state='UNKNOWN'",
+                       (outcome["state"], json.dumps(outcome), request_id))
+        return outcome
 
     def execute_trading_intent(self, request_id, action, payload, approval):
         try:
@@ -161,11 +182,13 @@ class TradingGuard:
         else:
             try:
                 if action == "submit":
+                    if hasattr(self.main.gateways[gateway], "reconcile_intent"):
+                        request.reference = "cq" + request_id[:20]
                     vt_orderid = self.main.send_order(request, gateway)
                     result = {"state": "ACCEPTED", "vt_orderid": vt_orderid} if vt_orderid else unknown
                 else:
                     self.main.cancel_order(request, gateway)
-                    result = {"state": "ACCEPTED"}
+                    result = unknown if hasattr(self.main.gateways[gateway], "reconcile_intent") else {"state": "ACCEPTED"}
             except Exception:
                 result = unknown
         with closing(self.db()) as db, db:

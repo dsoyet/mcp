@@ -67,6 +67,7 @@ class OAuth(Strict):
 
 class Permissions(Strict):
     read_only: bool = True
+    qmt_read_only_preview: bool = False
     allowed_gateways: list[str] = Field(default_factory=list)
     subscribe: bool = True
     track_trade_history: bool = False
@@ -78,6 +79,8 @@ class Permissions(Strict):
 
     @model_validator(mode="after")
     def trading_policy(self):
+        if self.qmt_read_only_preview and (not self.read_only or not self.allowed_gateways):
+            raise ValueError("QMT read-only previews require an explicit gateway allowlist")
         if not self.read_only and not (
             self.allowed_gateways and self.trading_accounts and self.trading_symbols
             and self.max_order_volume > 0 and self.max_order_notional > 0
@@ -109,6 +112,8 @@ class Config(Strict):
             or not self.permissions.read_only
         ):
             raise ValueError("Order RPC requires HTTP OAuth, an allowed gateway, and legacy mutations disabled")
+        if self.permissions.qmt_read_only_preview and self.order_socket is not None:
+            raise ValueError("Configure only one order preview route")
         return self
 
 

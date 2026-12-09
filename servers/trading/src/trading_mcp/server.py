@@ -281,6 +281,22 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
             """Request cancellation of a real active order with independent approval. Fills can occur before the exchange confirms cancellation."""
             return await order_action("cancel", order, approval)
 
+    elif config.permissions.qmt_read_only_preview:
+        @app.tool(annotations=READ, structured_output=True)
+        async def get_trading_permissions(gateway: Label, account: Label) -> dict[str, Any]:
+            """Read the effective permission boundary for read-only QMT access."""
+            return await dispatch(("status:read", "order:read"), query.qmt_read_only_permissions, gateway, account)
+
+        @app.tool(annotations=READ, structured_output=True)
+        async def preview_order(order: Order) -> dict[str, Any]:
+            """Validate a QMT limit order against live contract metadata without an execution intent."""
+            return await dispatch(("order:read",), query.qmt_preview, "submit", order)
+
+        @app.tool(annotations=READ, structured_output=True)
+        async def preview_cancel(order: Cancel) -> dict[str, Any]:
+            """Confirm a QMT order is active without requesting cancellation."""
+            return await dispatch(("order:read",), query.qmt_preview, "cancel", order)
+
     elif trading is not None:
         @app.tool(annotations=SUBSCRIBE, structured_output=True)
         async def preview_order(order: Order) -> dict[str, Any]:
