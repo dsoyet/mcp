@@ -73,6 +73,7 @@ class Permissions(Strict):
     subscribe: bool = True
     track_trade_history: bool = False
     trading_accounts: list[str] = Field(default_factory=list)
+    trading_subjects: list[str] = Field(default_factory=list)
     trading_symbols: list[str] = Field(default_factory=list)
     max_order_volume: Decimal = Field(default=Decimal("0"), ge=0, allow_inf_nan=False)
     max_order_notional: Decimal = Field(default=Decimal("0"), ge=0, allow_inf_nan=False)
@@ -101,6 +102,7 @@ class Config(Strict):
     oauth: OAuth | None = None
     order_socket: Path | None = None
     order_gateway: str | None = None
+    transaction_key_file: Path | None = None
 
     @model_validator(mode="after")
     def transport(self):
@@ -117,6 +119,12 @@ class Config(Strict):
             raise ValueError("Order RPC requires HTTP OAuth, an allowed gateway, and legacy mutations disabled")
         if self.permissions.qmt_read_only_preview and self.order_socket is not None:
             raise ValueError("Configure only one order preview route")
+        if self.transaction_key_file is not None and (
+            self.permissions.read_only or self.server.transport != "streamable-http"
+            or self.order_socket is not None or not self.permissions.trading_gateways
+            or not self.permissions.trading_subjects
+        ):
+            raise ValueError("OAuth confirmations require HTTP and an explicit trading gateway allowlist")
         return self
 
 
@@ -134,7 +142,11 @@ def load(path: Path | None = None) -> Config:
     if policy_file := os.environ.get("TRADING_MCP_TRADING_POLICY"):
         with Path(policy_file).open("rb") as source:
             overlay = tomllib.load(source)
-        if set(overlay) != {"trading_accounts", "trading_symbols", "max_order_volume", "max_order_notional"}:
+        if set(overlay) != {
+            "trading_accounts", "trading_subjects", "trading_symbols", "max_order_volume", "max_order_notional",
+        }:
             raise ValueError("Invalid host-local Trading MCP venue policy")
         data.setdefault("permissions", {}).update(overlay)
+    if key_file := os.environ.get("TRADING_MCP_TRANSACTION_KEY"):
+        data["transaction_key_file"] = key_file
     return Config.model_validate(data)

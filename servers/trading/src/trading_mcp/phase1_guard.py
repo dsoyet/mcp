@@ -2,6 +2,7 @@
 from base64 import b64decode
 from contextlib import closing
 from decimal import Decimal
+from hmac import compare_digest
 import json
 import os
 from pathlib import Path
@@ -12,10 +13,10 @@ from time import time
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import load_pem_public_key
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, model_validator
 
 from .config import Strict
-from .transactions import Cancel, Order, Positive, approval_message
+from .transactions import Cancel, Order, Positive, approval_message, transaction_mac
 
 
 class Venue(Strict):
@@ -27,8 +28,17 @@ class Venue(Strict):
 
 
 class Policy(Strict):
-    public_key_file: Path
+    public_key_file: Path | None = None
+    transaction_key_file: Path | None = None
     accounts: dict[str, Venue] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def authentication(self):
+        if bool(self.public_key_file) == bool(self.transaction_key_file):
+            raise ValueError("Configure exactly one transaction authentication mode")
+        if self.transaction_key_file and any(not venue.actors for venue in self.accounts.values()):
+            raise ValueError("OAuth confirmation requires an explicit subject allowlist")
+        return self
 
 
 class TradingGuard:
@@ -36,10 +46,16 @@ class TradingGuard:
         self.main = main
         self.policy = Policy.model_validate(policy)
         self.database = database
-        public_key = load_pem_public_key(self.policy.public_key_file.read_bytes())
-        if not isinstance(public_key, Ed25519PublicKey):
-            raise ValueError("Ed25519 operator public key required")
-        self.key = public_key
+        self.key = None
+        self.mac_key = None
+        if self.policy.transaction_key_file:
+            self.mac_key = self.policy.transaction_key_file.read_bytes()
+            if len(self.mac_key) != 32:
+                raise ValueError("Expected a 32-byte transaction service key")
+        else:
+            self.key = load_pem_public_key(self.policy.public_key_file.read_bytes())
+            if not isinstance(self.key, Ed25519PublicKey):
+                raise ValueError("Ed25519 operator public key required")
         try:
             os.close(os.open(database, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
         except FileExistsError:
@@ -55,7 +71,8 @@ class TradingGuard:
 
     def get_trading_protocol(self):
         return {
-            "version": 1, "operator_approval": True, "durable_request_ids": True,
+            "version": 1, "operator_approval": self.key is not None, "durable_request_ids": True,
+            "oauth_confirmation": self.mac_key is not None,
             "gateways": sorted(self.policy.accounts),
         }
 
@@ -160,16 +177,26 @@ class TradingGuard:
 
     def execute_trading_intent(self, request_id, action, payload, approval):
         try:
-            actor, expires, signature = (approval[key] for key in ("actor", "expires", "signature"))
+            actor, expires = (approval[key] for key in ("actor", "expires"))
             if not (
                 isinstance(request_id, str) and re.fullmatch(r"[0-9a-f]{32}", request_id)
                 and isinstance(actor, str) and 0 < len(actor) <= 256
-                and type(expires) is int and isinstance(signature, str) and len(signature) == 88
+                and type(expires) is int
                 and isinstance(payload, dict)
             ):
                 raise ValueError
             message = approval_message(request_id, actor, action, payload, expires)
-            self.key.verify(b64decode(signature, altchars=b"-_", validate=True), message)
+            if self.mac_key is not None:
+                mac = approval.get("mac")
+                if not isinstance(mac, str) or not re.fullmatch("[0-9a-f]{64}", mac) or not compare_digest(
+                    mac, transaction_mac(self.mac_key, message)
+                ):
+                    raise ValueError
+            else:
+                signature = approval.get("signature")
+                if not isinstance(signature, str) or len(signature) != 88:
+                    raise ValueError
+                self.key.verify(b64decode(signature, altchars=b"-_", validate=True), message)
         except (KeyError, TypeError, ValueError, InvalidSignature):
             return {"state": "REJECTED", "code": "INVALID_OPERATOR_APPROVAL"}
         venue = self.policy.accounts.get(payload.get("gateway"))

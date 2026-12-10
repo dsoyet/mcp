@@ -298,6 +298,10 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
             return await dispatch(("order:read",), query.qmt_preview, "cancel", order)
 
     elif trading is not None:
+        def trading_subject_allowed():
+            token = get_access_token()
+            return trading.key is None or (token is not None and token.subject in config.permissions.trading_subjects)
+
         def trading_meta(scope):
             if config.oauth is None:
                 return None
@@ -315,37 +319,52 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
                 ready = capabilities.get("trading_ready")
                 return {"ok": True, "gateway": gateway, "account": account,
                         "trading_enabled": enabled, "trading_ready": ready,
-                        "operator_approval_required": True,
+                        "operator_approval_required": trading.key is None,
+                        "explicit_confirmation_required": trading.key is not None,
                         "actions": {name: f"order:{name}" in scopes and ready is not False and enabled is not False
                                     for name in ("preview", "submit", "cancel")}}
 
             token = get_access_token()
             scopes = token.scopes if token else ()
+            if not trading_subject_allowed():
+                return error("TRADING_SUBJECT_FORBIDDEN")
             return await dispatch(("order:read",), permissions)
 
         @app.tool(annotations=SUBSCRIBE, structured_output=True, meta=trading_meta("order:preview"))
         async def preview_order(order: Order) -> dict[str, Any]:
             """Prepare an order intent for independent operator approval. This never submits an order."""
+            if not trading_subject_allowed():
+                return error("TRADING_SUBJECT_FORBIDDEN")
             return await dispatch(("order:preview",), trading.prepare, "submit", order, subject=True)
 
         @app.tool(annotations=SUBSCRIBE, structured_output=True, meta=trading_meta("order:preview"))
         async def preview_cancel(order: Cancel) -> dict[str, Any]:
             """Prepare a cancellation intent for independent operator approval."""
+            if not trading_subject_allowed():
+                return error("TRADING_SUBJECT_FORBIDDEN")
             return await dispatch(("order:preview",), trading.prepare, "cancel", order, subject=True)
 
         @app.tool(annotations=TRADE, structured_output=True, meta=trading_meta("order:submit"))
-        async def send_order(request_id: str) -> dict[str, Any]:
-            """Submit the exact independently approved intent once."""
-            return await dispatch(("order:submit",), trading.execute, request_id, "submit", subject=True)
+        async def send_order(request_id: str, digest: str | None = None, confirm: bool = False) -> dict[str, Any]:
+            """Execute the previewed action once. With OAuth, supply its digest and set confirm only after the user's explicit confirmation."""
+            if not trading_subject_allowed():
+                return error("TRADING_SUBJECT_FORBIDDEN")
+            return await dispatch(("order:submit",), trading.execute, request_id, "submit",
+                                  digest=digest, confirm=confirm, subject=True)
 
         @app.tool(annotations=TRADE, structured_output=True, meta=trading_meta("order:cancel"))
-        async def cancel_order(request_id: str) -> dict[str, Any]:
-            """Cancel the order in the independently approved intent once."""
-            return await dispatch(("order:cancel",), trading.execute, request_id, "cancel", subject=True)
+        async def cancel_order(request_id: str, digest: str | None = None, confirm: bool = False) -> dict[str, Any]:
+            """Execute the previewed action once. With OAuth, supply its digest and set confirm only after the user's explicit confirmation."""
+            if not trading_subject_allowed():
+                return error("TRADING_SUBJECT_FORBIDDEN")
+            return await dispatch(("order:cancel",), trading.execute, request_id, "cancel",
+                                  digest=digest, confirm=confirm, subject=True)
 
         @app.tool(annotations=READ, structured_output=True)
         async def get_operation_status(request_id: str) -> dict[str, Any]:
             """Read the durable status. UNKNOWN requires reconciliation and is not authorization to retry."""
+            if not trading_subject_allowed():
+                return error("TRADING_SUBJECT_FORBIDDEN")
             return await dispatch(("order:read",), trading.status, request_id, subject=True)
     return app
 

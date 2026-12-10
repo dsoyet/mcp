@@ -3,6 +3,7 @@ from base64 import urlsafe_b64encode
 from contextlib import closing, contextmanager
 from decimal import Decimal
 from hashlib import sha256
+from hmac import compare_digest, digest as mac_digest
 import json
 import os
 import sqlite3
@@ -25,6 +26,10 @@ def approval_message(request_id, actor, action, payload, expires):
         ["trading-mcp-approval-v1", request_id, actor, action, payload, expires],
         separators=(",", ":"), sort_keys=True,
     ).encode()
+
+
+def transaction_mac(key, message):
+    return mac_digest(key, b"trading-mcp-oauth-confirmed-v1\0" + message, "sha256").hex()
 
 
 class Order(Strict):
@@ -51,6 +56,9 @@ class Transactions:
         self.config = config
         self.query = query
         self.path = config.permissions.state_file
+        self.key = config.transaction_key_file.read_bytes() if config.transaction_key_file else None
+        if self.key is not None and len(self.key) != 32:
+            raise ValueError("Expected a 32-byte transaction service key")
 
     @contextmanager
     def db(self):
@@ -78,9 +86,10 @@ class Transactions:
             raise
         if (
             not isinstance(capabilities, dict) or capabilities.get("version") != 1
-            or capabilities.get("operator_approval") is not True
             or capabilities.get("durable_request_ids") is not True
             or gateway not in capabilities.get("gateways", [])
+            or (capabilities.get("oauth_confirmation") is not True if self.key is not None
+                else capabilities.get("operator_approval") is not True)
         ):
             raise RpcError("TRANSACTIONAL_GATEWAY_REQUIRED")
 
@@ -123,11 +132,12 @@ class Transactions:
         expires = int(time()) + 300
         raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         digest = sha256(approval_message(request_id, actor, action, payload, expires)).hexdigest()
+        state = "AWAITING_CONFIRMATION" if self.key is not None else "AWAITING_APPROVAL"
         with self.db() as db:
-            db.execute("INSERT INTO op VALUES (?,?,?,?,?,?,?,NULL,NULL)", (request_id, actor, action, raw, digest, expires, "AWAITING_APPROVAL"))
+            db.execute("INSERT INTO op VALUES (?,?,?,?,?,?,?,NULL,NULL)", (request_id, actor, action, raw, digest, expires, state))
         return {
             "ok": True, "request_id": request_id, "digest": digest, "expires_at": expires,
-            "state": "AWAITING_APPROVAL", "margin_estimate": "not_provided",
+            "state": state, "intent": payload, "margin_estimate": "not_provided",
         }
 
     def lookup(self, db, request_id, actor=None):
@@ -163,7 +173,7 @@ class Transactions:
     @staticmethod
     def summary(row):
         state = row["state"]
-        if state in {"AWAITING_APPROVAL", "APPROVED"} and row["expires"] <= time():
+        if state in {"AWAITING_CONFIRMATION", "AWAITING_APPROVAL", "APPROVED"} and row["expires"] <= time():
             state = "EXPIRED"
         return {
             "ok": True, "request_id": row["id"], "state": state,
@@ -186,27 +196,37 @@ class Transactions:
                 raise RpcError("APPROVAL_REJECTED")
         return {"ok": True, "request_id": request_id, "state": "APPROVED"}
 
-    def execute(self, request_id, action, *, actor):
+    def execute(self, request_id, action, *, actor, digest=None, confirm=False):
         with self.db() as db:
             row = self.lookup(db, request_id, actor)
             if row["action"] != action:
                 raise RpcError("OPERATION_ACTION_MISMATCH")
         current = self.summary(row)
-        if current["state"] != "APPROVED":
+        expected = "AWAITING_CONFIRMATION" if self.key is not None else "APPROVED"
+        if self.key is not None and (confirm is not True or not isinstance(digest, str)
+                                     or not compare_digest(digest, row["digest"])):
+            raise RpcError("EXPLICIT_CONFIRMATION_REQUIRED")
+        if current["state"] != expected:
             return self.status(request_id, actor=actor) if current["state"] == "UNKNOWN" else current
         payload = json.loads(row["payload"])
         self.check_venue(payload["gateway"], payload["account"])
         self.backend(payload["gateway"])
         with self.db() as db:
             if db.execute(
-                "UPDATE op SET state='UNKNOWN' WHERE id=? AND state='APPROVED' AND expires>?",
-                (request_id, int(time())),
+                "UPDATE op SET state='UNKNOWN' WHERE id=? AND state=? AND expires>?",
+                (request_id, expected, int(time())),
             ).rowcount != 1:
                 return self.summary(self.lookup(db, request_id, actor))
+        approval = {"actor": actor, "expires": row["expires"]}
+        if self.key is not None:
+            message = approval_message(request_id, actor, action, payload, row["expires"])
+            approval["mac"] = transaction_mac(self.key, message)
+        else:
+            approval["signature"] = row["approval"]
         try:
             result = self.query.rpc.call(
                 "execute_trading_intent", request_id, action, payload,
-                {"actor": actor, "expires": row["expires"], "signature": row["approval"]},
+                approval,
             )
         except RpcError:
             return self.status(request_id, actor=actor)

@@ -14,10 +14,11 @@ from trading_mcp.queries import Queries
 from trading_mcp.rpc_client import PhaseOneClient, RpcError
 from trading_mcp.transactions import Cancel, Order, Transactions
 
-from test_trading import Backend, endpoints
+from test_trading import AUTH, Backend, endpoints
 
 
-def test_guarded_native_dispatch_and_atomic_duplicate(tmp_path):
+@pytest.mark.parametrize("oauth", [False, True])
+def test_guarded_native_dispatch_and_atomic_duplicate(tmp_path, oauth):
     backend = Backend()
     native = []
     runtime = SimpleNamespace(
@@ -40,10 +41,13 @@ def test_guarded_native_dispatch_and_atomic_duplicate(tmp_path):
     )
     public = tmp_path / "operator.pem"
     public.write_bytes(backend.key.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo))
+    transaction_key = tmp_path / "transaction.key"
+    transaction_key.write_bytes(bytes(range(32)))
+    authentication = {"transaction_key_file": transaction_key} if oauth else {"public_key_file": public}
     guard = TradingGuard(main, {
-        "public_key_file": public,
+        **authentication,
         "accounts": {"MOCK": {"account": "sample", "symbols": ["DEMO.LOCAL"],
-                             "max_order_volume": 2, "max_order_notional": 1000}},
+                             "max_order_volume": 2, "max_order_notional": 1000, "actors": ["operator"]}},
     }, tmp_path / "server.sqlite3")
     rpc = RpcServer()
     rpc.register(backend.get_server_status)
@@ -52,9 +56,12 @@ def test_guarded_native_dispatch_and_atomic_duplicate(tmp_path):
     req, pub = endpoints()
     rpc.start(req, pub)
     try:
-        cfg = Config(rpc={"request_address": req}, permissions={
+        transport = ({"server": {"transport": "streamable-http"}, "oauth": AUTH,
+                      "transaction_key_file": transaction_key} if oauth else {})
+        cfg = Config(**transport, rpc={"request_address": req}, permissions={
             "read_only": False, "state_file": tmp_path / "client.sqlite3",
             "allowed_gateways": ["MOCK"], "trading_accounts": ["sample"],
+            "trading_gateways": ["MOCK"], "trading_subjects": ["operator"],
             "trading_symbols": ["DEMO.LOCAL"], "max_order_volume": 2, "max_order_notional": 1000,
         })
         client = PhaseOneClient(req, 1000)
@@ -68,9 +75,16 @@ def test_guarded_native_dispatch_and_atomic_duplicate(tmp_path):
         for action, intent in (("submit", order), ("cancel", Cancel(gateway="MOCK", account="sample", vt_orderid="MOCK.existing"))):
             operation = service.prepare(action, intent, actor="operator")
             oid = operation["request_id"]
-            service.approve(oid, operation["digest"], backend.key)
+            if oauth:
+                with pytest.raises(RpcError, match="EXPLICIT_CONFIRMATION_REQUIRED"):
+                    service.execute(oid, action, actor="operator", digest=operation["digest"])
+                with pytest.raises(RpcError, match="NOT_FOUND"):
+                    service.execute(oid, action, actor="someone-else", digest=operation["digest"], confirm=True)
+            else:
+                service.approve(oid, operation["digest"], backend.key)
             with ThreadPoolExecutor(max_workers=2) as workers:
-                attempts = [workers.submit(service.execute, oid, action, actor="operator") for _ in range(2)]
+                attempts = [workers.submit(service.execute, oid, action, actor="operator",
+                                           digest=operation["digest"], confirm=True) for _ in range(2)]
                 assert {item.result()["state"] for item in attempts} <= {"ACCEPTED", "UNKNOWN"}
             assert service.status(oid, actor="operator")["state"] == "ACCEPTED"
         assert [(kind, gateway) for kind, _, gateway in native] == [("submit", "MOCK"), ("cancel", "MOCK")]
