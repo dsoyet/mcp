@@ -84,12 +84,16 @@ class Transactions:
         ):
             raise RpcError("TRANSACTIONAL_GATEWAY_REQUIRED")
 
+    def check_venue(self, gateway, account):
+        policy = self.config.permissions
+        if gateway not in (policy.trading_gateways or policy.allowed_gateways):
+            raise RpcError("TRADING_GATEWAY_FORBIDDEN")
+        if account not in policy.trading_accounts:
+            raise RpcError("TRADING_ACCOUNT_FORBIDDEN")
+
     def prepare(self, action, order, *, actor):
         policy = self.config.permissions
-        if not policy.allowed_gateways or order.gateway not in policy.allowed_gateways:
-            raise RpcError("TRADING_GATEWAY_FORBIDDEN")
-        if order.account not in policy.trading_accounts:
-            raise RpcError("TRADING_ACCOUNT_FORBIDDEN")
+        self.check_venue(order.gateway, order.account)
         if action == "submit":
             from vnpy.trader.constant import Direction, Exchange, Offset, OrderType
             from vnpy.trader.object import OrderRequest
@@ -191,6 +195,7 @@ class Transactions:
         if current["state"] != "APPROVED":
             return self.status(request_id, actor=actor) if current["state"] == "UNKNOWN" else current
         payload = json.loads(row["payload"])
+        self.check_venue(payload["gateway"], payload["account"])
         self.backend(payload["gateway"])
         with self.db() as db:
             if db.execute(

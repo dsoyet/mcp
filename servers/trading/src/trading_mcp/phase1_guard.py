@@ -23,6 +23,7 @@ class Venue(Strict):
     symbols: list[str] = Field(min_length=1)
     max_order_volume: Positive
     max_order_notional: Positive
+    actors: list[str] = Field(default_factory=list)
 
 
 class Policy(Strict):
@@ -79,16 +80,23 @@ class TradingGuard:
         entry = runtime.entry(intent.gateway)
         gate = self.main.gateways[intent.gateway]
         row = runtime.snapshot()["gateways"][intent.gateway]
+        qmt = entry.get("kind") == "qmt"
+        enabled = getattr(runtime, "gateway_policies", {}).get(intent.gateway, runtime.policy).allow_trading
         if (
-            not runtime.policy.allow_trading or not entry.get("enable_trading")
-            or row["state"] != "READY" or action == "submit" and row.get("trading_ready") is False
+            not enabled or not entry.get("enable_trading") or row["state"] != "READY"
+            or qmt and row.get("trading_ready") is not True
+            or action == "submit" and row.get("trading_ready") is False
         ):
             raise PermissionError("GATEWAY_TRADING_NOT_READY")
         source_account = getattr(gate, "source_account", None)
         if source_account is not None and source_account != intent.account:
             raise PermissionError("CONNECTED_ACCOUNT_MISMATCH")
         if action == "cancel":
-            order = self.main.get_order(intent.vt_orderid)
+            if qmt:
+                order = next((item for item in gate.execution_view("active_orders")
+                              if item.vt_orderid == intent.vt_orderid), None)
+            else:
+                order = self.main.get_order(intent.vt_orderid)
             if order is None or order.gateway_name != intent.gateway or not order.is_active():
                 raise ValueError("ACTIVE_ORDER_NOT_FOUND")
             if order.vt_symbol not in venue.symbols:
@@ -112,8 +120,9 @@ class TradingGuard:
         size = Decimal(str(contract.size))
         if size <= 0 or intent.price * intent.volume * size > venue.max_order_notional:
             raise PermissionError("ORDER_NOTIONAL_LIMIT")
-        if entry.get("kind") == "qmt":
+        if qmt:
             gate.prepare_order(request)
+            gate.check_execution_funds(request)
         return intent.gateway, request
 
     def preview_trading_intent(self, action, payload):
@@ -156,12 +165,16 @@ class TradingGuard:
                 isinstance(request_id, str) and re.fullmatch(r"[0-9a-f]{32}", request_id)
                 and isinstance(actor, str) and 0 < len(actor) <= 256
                 and type(expires) is int and isinstance(signature, str) and len(signature) == 88
+                and isinstance(payload, dict)
             ):
                 raise ValueError
             message = approval_message(request_id, actor, action, payload, expires)
             self.key.verify(b64decode(signature, altchars=b"-_", validate=True), message)
         except (KeyError, TypeError, ValueError, InvalidSignature):
             return {"state": "REJECTED", "code": "INVALID_OPERATOR_APPROVAL"}
+        venue = self.policy.accounts.get(payload.get("gateway"))
+        if venue is None or venue.actors and actor not in venue.actors:
+            return {"state": "REJECTED", "code": "ACTOR_NOT_AUTHORIZED_FOR_VENUE"}
         with closing(self.db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute("SELECT message,result FROM operations WHERE id=?", (request_id,)).fetchone()
@@ -197,14 +210,12 @@ class TradingGuard:
         return result
 
     def install(self, rpc):
-        def send_order(*args, **kwargs):
-            self.denied(*args, **kwargs)
+        for name in ("send_order", "cancel_order", "send_orders", "cancel_orders", "send_quote", "cancel_quote"):
+            def reject(*args, **kwargs):
+                self.denied(*args, **kwargs)
 
-        def cancel_order(*args, **kwargs):
-            self.denied(*args, **kwargs)
-
-        rpc.register(send_order)
-        rpc.register(cancel_order)
+            reject.__name__ = name
+            rpc.register(reject)
         for method in (self.get_trading_protocol, self.preview_trading_intent,
                        self.execute_trading_intent, self.get_trading_operation):
             rpc.register(method)

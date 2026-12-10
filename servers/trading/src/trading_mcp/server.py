@@ -298,22 +298,47 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
             return await dispatch(("order:read",), query.qmt_preview, "cancel", order)
 
     elif trading is not None:
-        @app.tool(annotations=SUBSCRIBE, structured_output=True)
+        def trading_meta(scope):
+            if config.oauth is None:
+                return None
+            return {"securitySchemes": [{"type": "oauth2", "scopes": [config.oauth.access_scope, scope]}]}
+
+        @app.tool(annotations=READ, structured_output=True)
+        async def get_trading_permissions(gateway: Label, account: Label) -> dict[str, Any]:
+            def permissions():
+                trading.check_venue(gateway, account)
+                trading.backend(gateway)
+                capabilities = query.capabilities(gateway).get("orders", {})
+                if not isinstance(capabilities, dict):
+                    capabilities = {}
+                enabled = capabilities.get("trading_enabled")
+                ready = capabilities.get("trading_ready")
+                return {"ok": True, "gateway": gateway, "account": account,
+                        "trading_enabled": enabled, "trading_ready": ready,
+                        "operator_approval_required": True,
+                        "actions": {name: f"order:{name}" in scopes and ready is not False and enabled is not False
+                                    for name in ("preview", "submit", "cancel")}}
+
+            token = get_access_token()
+            scopes = token.scopes if token else ()
+            return await dispatch(("order:read",), permissions)
+
+        @app.tool(annotations=SUBSCRIBE, structured_output=True, meta=trading_meta("order:preview"))
         async def preview_order(order: Order) -> dict[str, Any]:
             """Prepare an order intent for independent operator approval. This never submits an order."""
             return await dispatch(("order:preview",), trading.prepare, "submit", order, subject=True)
 
-        @app.tool(annotations=SUBSCRIBE, structured_output=True)
+        @app.tool(annotations=SUBSCRIBE, structured_output=True, meta=trading_meta("order:preview"))
         async def preview_cancel(order: Cancel) -> dict[str, Any]:
             """Prepare a cancellation intent for independent operator approval."""
             return await dispatch(("order:preview",), trading.prepare, "cancel", order, subject=True)
 
-        @app.tool(annotations=TRADE, structured_output=True)
+        @app.tool(annotations=TRADE, structured_output=True, meta=trading_meta("order:submit"))
         async def send_order(request_id: str) -> dict[str, Any]:
             """Submit the exact independently approved intent once."""
             return await dispatch(("order:submit",), trading.execute, request_id, "submit", subject=True)
 
-        @app.tool(annotations=TRADE, structured_output=True)
+        @app.tool(annotations=TRADE, structured_output=True, meta=trading_meta("order:cancel"))
         async def cancel_order(request_id: str) -> dict[str, Any]:
             """Cancel the order in the independently approved intent once."""
             return await dispatch(("order:cancel",), trading.execute, request_id, "cancel", subject=True)

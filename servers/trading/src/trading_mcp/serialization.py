@@ -7,6 +7,7 @@ from math import isfinite
 IDS = (
     "vt_symbol", "vt_orderid", "vt_tradeid", "vt_positionid", "vt_accountid",
     "source_market", "source_account", "source_currency",
+    "trading_day", "time_in_force", "valid_until", "lifecycle_state", "commission",
 )
 SAFE_EXTRA = {
     "exchange_order_id", "client_order_id", "position_side", "source", "uncertain",

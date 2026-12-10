@@ -300,6 +300,10 @@ class Queries:
             result["trade_history_state"] = state
             result["data_state"] = {"synchronized": "present", "synchronized_empty": "empty",
                                     "partial": "partial"}.get(state, "not_synchronized")
+            if coverage[gateway].get("local_history_persistent") and result["items"]:
+                result["data_state"] = {
+                    "synchronized": "present", "synchronized_empty": "present", "partial": "partial"
+                }.get(state, "cached")
         return result
 
     def track_trade_history(self, gateway, contract):

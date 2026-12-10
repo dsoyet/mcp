@@ -69,6 +69,7 @@ class Permissions(Strict):
     read_only: bool = True
     qmt_read_only_preview: bool = False
     allowed_gateways: list[str] = Field(default_factory=list)
+    trading_gateways: list[str] = Field(default_factory=list)
     subscribe: bool = True
     track_trade_history: bool = False
     trading_accounts: list[str] = Field(default_factory=list)
@@ -86,6 +87,8 @@ class Permissions(Strict):
             and self.max_order_volume > 0 and self.max_order_notional > 0
         ):
             raise ValueError("Trading mode requires explicit allowlists and positive limits")
+        if set(self.trading_gateways) - set(self.allowed_gateways):
+            raise ValueError("Trading gateways must also be in the read allowlist")
         return self
 
 
@@ -128,4 +131,10 @@ def load(path: Path | None = None) -> Config:
         data = {}
     if endpoint := os.environ.get("TRADING_MCP_RPC_ADDRESS"):
         data.setdefault("rpc", {})["request_address"] = endpoint
+    if policy_file := os.environ.get("TRADING_MCP_TRADING_POLICY"):
+        with Path(policy_file).open("rb") as source:
+            overlay = tomllib.load(source)
+        if set(overlay) != {"trading_accounts", "trading_symbols", "max_order_volume", "max_order_notional"}:
+            raise ValueError("Invalid host-local Trading MCP venue policy")
+        data.setdefault("permissions", {}).update(overlay)
     return Config.model_validate(data)
