@@ -191,13 +191,13 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
 
     @app.tool(annotations=READ, structured_output=True)
     async def get_contract(gateway: str, vt_symbol: str) -> dict[str, Any]:
-        """Find a cached contract by its gateway and full native symbol."""
+        """Find a contract by gateway and full symbol. QMT resolves uncached securities from the venue."""
         return await dispatch(("market:read",), query.view, "contracts", gateway, contract=vt_symbol, limit=1)
 
     @app.tool(annotations=READ, structured_output=True)
     async def search_contracts(search: str, gateway: str | None = None, exchange: str | None = None,
                                limit: Limit = 50, cursor: str | None = None) -> dict[str, Any]:
-        """Search cached contract names and symbols without changing subscriptions."""
+        """Search cached names or symbols. QMT also resolves exact security codes without a market subscription."""
         return await dispatch(("market:read",), query.view, "contracts", gateway, exchange=exchange, search=search, limit=limit, token=cursor)
 
     @app.tool(annotations=SUBSCRIBE if config.permissions.subscribe else READ, structured_output=True)

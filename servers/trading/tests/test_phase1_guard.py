@@ -17,13 +17,13 @@ from trading_mcp.transactions import Cancel, Order, Transactions
 from test_trading import AUTH, Backend, endpoints
 
 
-@pytest.mark.parametrize("oauth", [False, True])
-def test_guarded_native_dispatch_and_atomic_duplicate(tmp_path, oauth):
+@pytest.mark.parametrize(("oauth", "qmt_native"), [(False, False), (True, False), (True, True)])
+def test_guarded_native_dispatch_and_atomic_duplicate(tmp_path, oauth, qmt_native):
     backend = Backend()
     native = []
     runtime = SimpleNamespace(
         policy=SimpleNamespace(allow_trading=True),
-        entry=lambda gateway: {"enable_trading": True},
+        entry=lambda gateway: {"enable_trading": True, "kind": "qmt" if qmt_native else "mock"},
         snapshot=backend.get_server_status,
     )
     contract = ContractData(gateway_name="MOCK", symbol="DEMO", exchange=Exchange.LOCAL,
@@ -33,8 +33,13 @@ def test_guarded_native_dispatch_and_atomic_duplicate(tmp_path, oauth):
         type=OrderType.LIMIT, direction=Direction.LONG, status=Status.NOTTRADED,
         datetime=datetime.now(timezone.utc),
     )
+    gate = SimpleNamespace(source_account="sample", resolve_contract=lambda _: contract,
+                           execution_view=lambda _: [existing], prepare_order=lambda _: None,
+                           check_execution_funds=lambda _: None)
+    if qmt_native:
+        runtime.snapshot = lambda: {"gateways": {"MOCK": {"state": "READY", "trading_ready": True}}}
     main = SimpleNamespace(
-        runtime=runtime, gateways={"MOCK": SimpleNamespace(source_account="sample")},
+        runtime=runtime, gateways={"MOCK": gate},
         get_contract=lambda symbol: contract, get_order=lambda order_id: existing,
         send_order=lambda request, gateway: native.append(("submit", request, gateway)) or "MOCK.42",
         cancel_order=lambda request, gateway: native.append(("cancel", request, gateway)),
@@ -44,10 +49,11 @@ def test_guarded_native_dispatch_and_atomic_duplicate(tmp_path, oauth):
     transaction_key = tmp_path / "transaction.key"
     transaction_key.write_bytes(bytes(range(32)))
     authentication = {"transaction_key_file": transaction_key} if oauth else {"public_key_file": public}
+    limits = ({"native_qmt_rules": True} if qmt_native else
+              {"symbols": ["DEMO.LOCAL"], "max_order_volume": 2, "max_order_notional": 1000})
     guard = TradingGuard(main, {
         **authentication,
-        "accounts": {"MOCK": {"account": "sample", "symbols": ["DEMO.LOCAL"],
-                             "max_order_volume": 2, "max_order_notional": 1000, "actors": ["operator"]}},
+        "accounts": {"MOCK": {"account": "sample", "actors": ["operator"], **limits}},
     }, tmp_path / "server.sqlite3")
     rpc = RpcServer()
     rpc.register(backend.get_server_status)
@@ -58,18 +64,21 @@ def test_guarded_native_dispatch_and_atomic_duplicate(tmp_path, oauth):
     try:
         transport = ({"server": {"transport": "streamable-http"}, "oauth": AUTH,
                       "transaction_key_file": transaction_key} if oauth else {})
+        client_limits = ({"native_qmt_rules": True} if qmt_native else
+                         {"trading_symbols": ["DEMO.LOCAL"], "max_order_volume": 2, "max_order_notional": 1000})
         cfg = Config(**transport, rpc={"request_address": req}, permissions={
             "read_only": False, "state_file": tmp_path / "client.sqlite3",
             "allowed_gateways": ["MOCK"], "trading_accounts": ["sample"],
             "trading_gateways": ["MOCK"], "trading_subjects": ["operator"],
-            "trading_symbols": ["DEMO.LOCAL"], "max_order_volume": 2, "max_order_notional": 1000,
+            **client_limits,
         })
         client = PhaseOneClient(req, 1000)
         with pytest.raises(RpcError, match="RPC_REJECTED"):
             client.call("send_order", None, "MOCK")
         service = Transactions(cfg, Queries(client, cfg))
         order = Order(gateway="MOCK", account="sample", symbol="DEMO", exchange="LOCAL",
-                      direction="LONG", offset="OPEN", order_type="LIMIT", price="5", volume="1")
+                      direction="LONG", offset="OPEN", order_type="LIMIT",
+                      price="500" if qmt_native else "5", volume="200000" if qmt_native else "1")
         invalid = client.call("execute_trading_intent", "0" * 32, "submit", order.model_dump(mode="json"), {})
         assert invalid["code"] == "INVALID_OPERATOR_APPROVAL"
         for action, intent in (("submit", order), ("cancel", Cancel(gateway="MOCK", account="sample", vt_orderid="MOCK.existing"))):

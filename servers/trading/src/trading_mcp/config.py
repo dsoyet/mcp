@@ -74,6 +74,7 @@ class Permissions(Strict):
     track_trade_history: bool = False
     trading_accounts: list[str] = Field(default_factory=list)
     trading_subjects: list[str] = Field(default_factory=list)
+    native_qmt_rules: bool = False
     trading_symbols: list[str] = Field(default_factory=list)
     max_order_volume: Decimal = Field(default=Decimal("0"), ge=0, allow_inf_nan=False)
     max_order_notional: Decimal = Field(default=Decimal("0"), ge=0, allow_inf_nan=False)
@@ -83,7 +84,11 @@ class Permissions(Strict):
     def trading_policy(self):
         if self.qmt_read_only_preview and (not self.read_only or not self.allowed_gateways):
             raise ValueError("QMT read-only previews require an explicit gateway allowlist")
-        if not self.read_only and not (
+        if self.native_qmt_rules:
+            if (self.read_only or not self.trading_gateways or not self.trading_accounts or
+                    self.trading_symbols or self.max_order_volume or self.max_order_notional):
+                raise ValueError("Native QMT rules require explicit venue and account binding without local symbol or size limits")
+        elif not self.read_only and not (
             self.allowed_gateways and self.trading_accounts and self.trading_symbols
             and self.max_order_volume > 0 and self.max_order_notional > 0
         ):
@@ -125,6 +130,8 @@ class Config(Strict):
             or not self.permissions.trading_subjects
         ):
             raise ValueError("OAuth confirmations require HTTP and an explicit trading gateway allowlist")
+        if self.permissions.native_qmt_rules and self.transaction_key_file is None:
+            raise ValueError("Native QMT rules require scoped OAuth confirmation")
         return self
 
 
@@ -142,9 +149,10 @@ def load(path: Path | None = None) -> Config:
     if policy_file := os.environ.get("TRADING_MCP_TRADING_POLICY"):
         with Path(policy_file).open("rb") as source:
             overlay = tomllib.load(source)
-        if set(overlay) != {
-            "trading_accounts", "trading_subjects", "trading_symbols", "max_order_volume", "max_order_notional",
-        }:
+        fields = {"trading_accounts", "trading_subjects"}
+        if not data.get("permissions", {}).get("native_qmt_rules"):
+            fields.update({"trading_symbols", "max_order_volume", "max_order_notional"})
+        if set(overlay) != fields:
             raise ValueError("Invalid host-local Trading MCP venue policy")
         data.setdefault("permissions", {}).update(overlay)
     if key_file := os.environ.get("TRADING_MCP_TRANSACTION_KEY"):

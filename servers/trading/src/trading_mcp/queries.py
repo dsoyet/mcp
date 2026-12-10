@@ -3,6 +3,7 @@ from datetime import datetime
 from time import monotonic, sleep
 import hashlib
 import json
+import re
 from typing import Annotated
 
 from pydantic import Field
@@ -23,6 +24,16 @@ IDS = {
     "ticks": "vt_symbol",
 }
 POSITION_TABLES = {"accounts", "positions"}
+QMT_EXCHANGES = {"SH": "SSE", "SZ": "SZSE", "BJ": "BSE", "SSE": "SSE", "SZSE": "SZSE", "BSE": "BSE"}
+
+
+def qmt_contract_codes(text, exchange=None):
+    match = re.fullmatch(r"([0-9]{6})(?:\.([a-zA-Z]+))?", (text or "").strip())
+    if not match:
+        return []
+    suffix = (match[2] or exchange or "").upper()
+    exchanges = [QMT_EXCHANGES[suffix]] if suffix in QMT_EXCHANGES else [] if suffix else ["SSE", "SZSE", "BSE"]
+    return [f"{match[1]}.{market}" for market in exchanges]
 
 
 def value(item, key, default=None):
@@ -108,6 +119,22 @@ class Queries:
                 evidence = {"state": "unavailable", "gateway_status": status.get("state"),
                             "sync_complete": False, "items": []}
             values = evidence["items"] if evidence is not None else snap.get(table, [])
+            qmt_search = []
+            if table == "contracts" and status.get("kind") == "qmt" and status.get("enabled"):
+                qmt_search = qmt_contract_codes(search, exchange)
+                requested = [contract] if isinstance(contract, str) else contract or qmt_search
+                cached = {value(item, "vt_symbol") for item in values}
+                values = list(values)
+                for symbol in requested:
+                    if symbol in cached:
+                        continue
+                    try:
+                        item = self.resolve_qmt_contract(name, symbol)
+                    except RpcError as exc:
+                        failures[name] = exc.code
+                        break
+                    if item is not None:
+                        values.append(item)
             if account is not None and values and not any(
                 value(item, "source_account") or value(item, "vt_accountid")
                 for item in values
@@ -140,7 +167,7 @@ class Queries:
                     value(value(item, "exchange"), "name"), value(value(item, "exchange"), "value"),
                 ):
                     continue
-                if search and search.casefold() not in (
+                if search and value(item, "vt_symbol") not in qmt_search and search.casefold() not in (
                     f"{value(item, 'vt_symbol', '')} {value(item, 'name', '')}".casefold()
                 ):
                     continue
@@ -211,9 +238,24 @@ class Queries:
         if snapshot["status"].get("error_code") == "CONTRACT_ID_COLLISION":
             raise RpcError("GATEWAY_CONTRACT_COLLISION")
         matches = [item for item in snapshot.get("contracts", []) if item.vt_symbol == contract and item.gateway_name == gateway]
+        if not matches and snapshot["status"].get("kind") == "qmt":
+            item = self.resolve_qmt_contract(gateway, contract)
+            if item is not None:
+                return item
         if len(matches) != 1:
             raise RpcError("CONTRACT_NOT_AVAILABLE")
         return matches[0]
+
+    def resolve_qmt_contract(self, gateway, vt_symbol):
+        try:
+            item = self.rpc.call("resolve_contract", gateway, vt_symbol, retry=True)
+        except RpcError as exc:
+            if exc.code == "RPC_METHOD_UNAVAILABLE":
+                return None
+            raise
+        if item is not None and (item.gateway_name != gateway or item.vt_symbol != vt_symbol):
+            raise RpcError("GATEWAY_CONTRACT_COLLISION")
+        return item
 
     def subscribe(self, gateway, contract):
         if not self.config.permissions.subscribe:

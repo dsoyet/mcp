@@ -254,6 +254,32 @@ def test_signed_transaction_and_duplicate(tmp_path, timeout, recovered, expected
     assert cancellation["state"] == "AWAITING_APPROVAL"
 
 
+def test_qmt_exact_contract_lookup_search_and_gateway_isolation():
+    class WithQmt(Backend):
+        def get_server_status(self):
+            state = super().get_server_status()
+            state["gateways"]["SECOND"] = state["gateways"]["SECOND"] | {"kind": "qmt"}
+            return state
+
+        def resolve_contract(self, name, vt_symbol):
+            assert name == "SECOND"
+            if vt_symbol == "510300.SSE":
+                return ContractData(gateway_name=name, symbol="510300", exchange=Exchange.SSE,
+                                    name="fixture", product=Product.EQUITY, size=1, pricetick=0.001)
+            return None
+
+    backend = WithQmt()
+    query = Queries(backend, Config())
+    assert query.contract("SECOND", "510300.SSE").vt_symbol == "510300.SSE"
+    for hint in ("510300.SH", "510300.SSE", "510300"):
+        view = query.view("contracts", "SECOND", search=hint)
+        assert [item["vt_symbol"] for item in view["items"]] == ["510300.SSE"]
+    assert query.view("contracts", "SECOND", search="950000.SZ")["items"] == []
+    before = len(backend.calls)
+    assert query.view("contracts", "MOCK", search="510300")["items"] == []
+    assert "resolve_contract" not in backend.calls[before:]
+
+
 def endpoints():
     with socket.socket() as req, socket.socket() as pub:
         req.bind(("127.0.0.1", 0))

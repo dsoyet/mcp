@@ -21,10 +21,20 @@ from .transactions import Cancel, Order, Positive, approval_message, transaction
 
 class Venue(Strict):
     account: str
-    symbols: list[str] = Field(min_length=1)
-    max_order_volume: Positive
-    max_order_notional: Positive
+    symbols: list[str] = Field(default_factory=list)
+    max_order_volume: Positive | None = None
+    max_order_notional: Positive | None = None
     actors: list[str] = Field(default_factory=list)
+    native_qmt_rules: bool = False
+
+    @model_validator(mode="after")
+    def restrictions(self):
+        if self.native_qmt_rules:
+            if self.symbols or self.max_order_volume is not None or self.max_order_notional is not None:
+                raise ValueError("Native QMT rules cannot be combined with local symbol or size limits")
+        elif not self.symbols or self.max_order_volume is None or self.max_order_notional is None:
+            raise ValueError("A capped venue requires symbols and positive size limits")
+        return self
 
 
 class Policy(Strict):
@@ -38,6 +48,8 @@ class Policy(Strict):
             raise ValueError("Configure exactly one transaction authentication mode")
         if self.transaction_key_file and any(not venue.actors for venue in self.accounts.values()):
             raise ValueError("OAuth confirmation requires an explicit subject allowlist")
+        if not self.transaction_key_file and any(venue.native_qmt_rules for venue in self.accounts.values()):
+            raise ValueError("Native QMT rules require scoped OAuth confirmation")
         return self
 
 
@@ -45,6 +57,9 @@ class TradingGuard:
     def __init__(self, main, policy, database: Path):
         self.main = main
         self.policy = Policy.model_validate(policy)
+        if any(venue.native_qmt_rules and main.runtime.entry(name)["kind"] != "qmt"
+               for name, venue in self.policy.accounts.items()):
+            raise ValueError("Only a QMT gateway can use native QMT rules")
         self.database = database
         self.key = None
         self.mac_key = None
@@ -74,6 +89,8 @@ class TradingGuard:
             "version": 1, "operator_approval": self.key is not None, "durable_request_ids": True,
             "oauth_confirmation": self.mac_key is not None,
             "gateways": sorted(self.policy.accounts),
+            "native_qmt_gateways": sorted(name for name, venue in self.policy.accounts.items()
+                                          if venue.native_qmt_rules),
         }
 
     @staticmethod
@@ -116,7 +133,7 @@ class TradingGuard:
                 order = self.main.get_order(intent.vt_orderid)
             if order is None or order.gateway_name != intent.gateway or not order.is_active():
                 raise ValueError("ACTIVE_ORDER_NOT_FOUND")
-            if order.vt_symbol not in venue.symbols:
+            if not venue.native_qmt_rules and order.vt_symbol not in venue.symbols:
                 raise PermissionError("CONTRACT_FORBIDDEN")
             return intent.gateway, order.create_cancel_request()
         if intent.order_type not in {"LIMIT", "FAK", "FOK"}:
@@ -124,18 +141,20 @@ class TradingGuard:
         request = OrderRequest(
             symbol=intent.symbol, exchange=Exchange[intent.exchange],
             direction=Direction[intent.direction], offset=Offset[intent.offset],
-            type=OrderType[intent.order_type], volume=float(intent.volume), price=float(intent.price),
+            type=OrderType[intent.order_type], volume=intent.volume if qmt else float(intent.volume),
+            price=intent.price if qmt else float(intent.price),
             reference=intent.reference,
         )
-        if request.vt_symbol not in venue.symbols:
+        if not venue.native_qmt_rules and request.vt_symbol not in venue.symbols:
             raise PermissionError("CONTRACT_FORBIDDEN")
-        contract = self.main.get_contract(request.vt_symbol)
+        contract = gate.resolve_contract(request.vt_symbol) if qmt else self.main.get_contract(request.vt_symbol)
         if contract is None or contract.gateway_name != intent.gateway:
             raise ValueError("CONTRACT_UNAVAILABLE")
-        if intent.volume > venue.max_order_volume:
+        if venue.max_order_volume is not None and intent.volume > venue.max_order_volume:
             raise PermissionError("ORDER_VOLUME_LIMIT")
         size = Decimal(str(contract.size))
-        if size <= 0 or intent.price * intent.volume * size > venue.max_order_notional:
+        if size <= 0 or (venue.max_order_notional is not None
+                         and intent.price * intent.volume * size > venue.max_order_notional):
             raise PermissionError("ORDER_NOTIONAL_LIMIT")
         if qmt:
             gate.prepare_order(request)

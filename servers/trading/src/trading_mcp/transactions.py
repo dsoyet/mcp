@@ -90,6 +90,7 @@ class Transactions:
             or gateway not in capabilities.get("gateways", [])
             or (capabilities.get("oauth_confirmation") is not True if self.key is not None
                 else capabilities.get("operator_approval") is not True)
+            or (self.config.permissions.native_qmt_rules and gateway not in capabilities.get("native_qmt_gateways", []))
         ):
             raise RpcError("TRANSACTIONAL_GATEWAY_REQUIRED")
 
@@ -103,7 +104,7 @@ class Transactions:
     def prepare(self, action, order, *, actor):
         policy = self.config.permissions
         self.check_venue(order.gateway, order.account)
-        if action == "submit":
+        if action == "submit" and not policy.native_qmt_rules:
             from vnpy.trader.constant import Direction, Exchange, Offset, OrderType
             from vnpy.trader.object import OrderRequest
 
