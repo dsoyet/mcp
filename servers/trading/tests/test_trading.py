@@ -226,8 +226,7 @@ def test_confirmed_transaction_and_duplicate(tmp_path, timeout, recovered, expec
     cfg = Config(server={"transport": "streamable-http"}, oauth=AUTH,
                  transaction_key_file=key_file, permissions={
         "read_only": False, "state_file": tmp_path / "operations.sqlite3",
-        "allowed_gateways": ["MOCK"], "trading_accounts": ["sample"],
-        "trading_gateways": ["MOCK"], "trading_subjects": ["alice"],
+        "trading_subject": "alice",
     })
     backend = Backend()
     service = Transactions(cfg, Queries(backend, cfg))
@@ -404,7 +403,6 @@ def test_phase3_scopes_control_order_tools(tmp_path, monkeypatch):
 
     mcp = create_server(Config(server={"transport": "streamable-http"}, oauth=AUTH,
                                permissions={"read_only": False, "allowed_gateways": ["MOCK"],
-                                            "trading_gateways": ["MOCK"], "trading_accounts": ["fixture"],
                                             "state_file": tmp_path / "ops.sqlite3"},
                                order_socket=tmp_path / "orders.sock"), Backend(), Tokens())
     order = dict(gateway="MOCK", account="fixture", symbol="DEMO", exchange="LOCAL", direction="LONG",

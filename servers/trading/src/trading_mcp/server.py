@@ -246,7 +246,7 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
         def trading_subject_allowed():
             token = get_access_token()
             return token is not None and bool(token.subject) and (
-                not config.permissions.trading_subjects or token.subject in config.permissions.trading_subjects
+                config.permissions.trading_subject is None or token.subject == config.permissions.trading_subject
             )
 
         def trading_meta(scope):
@@ -261,16 +261,12 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
                 if order_backend is not None:
                     return order_backend.call("get_trading_permissions", gateway, account, actor, list(scopes))
                 trading.backend(gateway)
-                capabilities = query.capabilities(gateway).get("orders", {})
-                if not isinstance(capabilities, dict):
-                    capabilities = {}
-                enabled = capabilities.get("trading_enabled")
-                ready = capabilities.get("trading_ready")
-                return {"ok": True, "gateway": gateway, "account": account,
-                        "trading_enabled": enabled, "trading_ready": ready,
-                        "explicit_confirmation_required": True,
-                        "actions": {name: config.transaction_scope(name) in scopes and ready is not False and enabled is not False
-                                    for name in ("preview", "submit", "cancel")}}
+                policy = trading.rpc.call("get_trading_permissions", gateway, account, retry=True)
+                if not policy["ok"]:
+                    return error(policy["code"])
+                return policy | {"gateway": gateway, "account": account, "explicit_confirmation_required": True,
+                                 "actions": {name: enabled and config.transaction_scope(name) in scopes
+                                             for name, enabled in policy["actions"].items()}}
 
             token = get_access_token()
             scopes = token.scopes if token else ()

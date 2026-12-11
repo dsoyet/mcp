@@ -90,16 +90,13 @@ class Transactions:
             or capabilities.get("durable_request_ids") is not True
             or gateway not in capabilities.get("gateways", [])
             or capabilities.get("oauth_confirmation") is not True
-            or (self.config.permissions.native_qmt_rules and gateway not in capabilities.get("native_qmt_gateways", []))
         ):
             raise RpcError("TRANSACTIONAL_GATEWAY_REQUIRED")
 
     def check_venue(self, gateway, account):
         policy = self.config.permissions
-        if gateway not in (policy.trading_gateways or policy.allowed_gateways):
+        if policy.allowed_gateways and gateway not in policy.allowed_gateways:
             raise RpcError("TRADING_GATEWAY_FORBIDDEN")
-        if account not in policy.trading_accounts:
-            raise RpcError("TRADING_ACCOUNT_FORBIDDEN")
 
     def prepare(self, action, order, *, actor):
         self.check_venue(order.gateway, order.account)

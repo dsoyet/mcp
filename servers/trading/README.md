@@ -26,6 +26,6 @@ Set `rpc.language` to match Phase 1, including its locale for enum pickles. MCP 
 
 ## Transaction lifecycle
 
-The configured OAuth client grants independent preview, submit and cancel scopes. Use get_trading_permissions to inspect the effective gateway/account policy. preview_order and preview_cancel return the exact normalized intent, a request ID, digest and expiry. The trusted client prompts the user and calls send_order or cancel_order with the same preview ID, digest and confirm=true only after consent. A different order requires a new preview.
+The configured OAuth client grants independent preview, submit and cancel scopes. Use get_trading_permissions to inspect the effective scopes, global stop state, and native readiness for the connected account. preview_order and preview_cancel return the exact normalized intent, a request ID, digest and expiry. The trusted client prompts the user and calls send_order or cancel_order with the same preview ID, digest and confirm=true only after consent. A different order requires a new preview.
 
 get_operation_status reads the durable operation record. An unknown result is reconciled with broker evidence under the same ID. The service does not resend it. Native execution rules, limits and cancellation permissions are enforced by the broker adapter. See the [transaction protocol](../../docs/transaction-protocol.md).

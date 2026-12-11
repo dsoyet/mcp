@@ -21,7 +21,7 @@ def test_guarded_native_dispatch_and_atomic_duplicate(tmp_path):
     native = []
     runtime = SimpleNamespace(
         policy=SimpleNamespace(allow_trading=True),
-        entry=lambda gateway: {"enable_trading": True, "kind": "qmt"},
+        entry=lambda gateway: {"kind": "qmt"},
         snapshot=backend.get_server_status,
     )
     contract = ContractData(gateway_name="MOCK", symbol="DEMO", exchange=Exchange.LOCAL,
@@ -34,7 +34,8 @@ def test_guarded_native_dispatch_and_atomic_duplicate(tmp_path):
     gate = SimpleNamespace(source_account="sample", resolve_contract=lambda _: contract,
                            execution_view=lambda _: [existing], prepare_order=lambda _: None,
                            check_execution_funds=lambda _: None)
-    runtime.snapshot = lambda: {"gateways": {"MOCK": {"state": "READY", "trading_ready": True}}}
+    runtime.snapshot = lambda: {"gateways": {"MOCK": {"state": "READY", "trading_ready": True,
+                                                     "account_initialized": True, "trading_account": gate.source_account}}}
     main = SimpleNamespace(
         runtime=runtime, gateways={"MOCK": gate},
         get_contract=lambda symbol: contract, get_order=lambda order_id: existing,
@@ -45,7 +46,7 @@ def test_guarded_native_dispatch_and_atomic_duplicate(tmp_path):
     transaction_key.write_bytes(bytes(range(32)))
     guard = TradingGuard(main, {
         "transaction_key_file": transaction_key,
-        "accounts": {"MOCK": {"account": "sample", "actors": ["operator"]}},
+        "trading_subject": "operator", "stop_file": tmp_path / "stop",
     }, tmp_path / "server.sqlite3")
     rpc = RpcServer()
     rpc.register(backend.get_server_status)
@@ -57,9 +58,7 @@ def test_guarded_native_dispatch_and_atomic_duplicate(tmp_path):
         cfg = Config(server={"transport": "streamable-http"}, oauth=AUTH,
                      transaction_key_file=transaction_key, rpc={"request_address": req}, permissions={
             "read_only": False, "state_file": tmp_path / "client.sqlite3",
-            "allowed_gateways": ["MOCK"], "trading_accounts": ["sample"],
-            "trading_gateways": ["MOCK"], "trading_subjects": ["operator"],
-            "native_qmt_rules": True,
+            "trading_subject": "operator",
         })
         client = PhaseOneClient(req, 1000)
         with pytest.raises(RpcError, match="RPC_REJECTED"):
@@ -83,6 +82,13 @@ def test_guarded_native_dispatch_and_atomic_duplicate(tmp_path):
                 assert {item.result()["state"] for item in attempts} <= {"ACCEPTED", "UNKNOWN"}
             assert service.status(oid, actor="operator")["state"] == "ACCEPTED"
         assert [(kind, gateway) for kind, _, gateway in native] == [("submit", "MOCK"), ("cancel", "MOCK")]
+        gate.source_account = "discovered"
+        assert not client.call("get_trading_permissions", "MOCK", "sample")["ok"]
+        assert client.call("get_trading_permissions", "MOCK", "discovered")["actions"]["submit"]
+        (tmp_path / "stop").touch()
+        assert client.call("get_trading_permissions", "MOCK", "discovered")["actions"] == {
+            "preview": True, "submit": False, "cancel": False,
+        }
     finally:
         rpc.stop()
         rpc.join()

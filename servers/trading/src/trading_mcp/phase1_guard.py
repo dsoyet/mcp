@@ -14,24 +14,16 @@ from .config import Strict
 from .transactions import Cancel, Order, approval_message, transaction_mac
 
 
-class Venue(Strict):
-    account: str
-    actors: list[str] = Field(min_length=1)
-    native_qmt_rules: bool = True
-
-
 class Policy(Strict):
     transaction_key_file: Path
-    accounts: dict[str, Venue] = Field(min_length=1)
+    trading_subject: str = Field(min_length=1, max_length=256)
+    stop_file: Path
 
 
 class TradingGuard:
     def __init__(self, main, policy, database: Path):
         self.main = main
         self.policy = Policy.model_validate(policy)
-        if any(venue.native_qmt_rules and main.runtime.entry(name)["kind"] != "qmt"
-               for name, venue in self.policy.accounts.items()):
-            raise ValueError("Only a QMT gateway can use native QMT rules")
         self.database = database
         self.mac_key = self.policy.transaction_key_file.read_bytes()
         if len(self.mac_key) != 32:
@@ -50,18 +42,33 @@ class TradingGuard:
         return sqlite3.connect(self.database, timeout=5)
 
     def get_trading_protocol(self):
+        runtime = self.main.runtime
+        gateways = {name: runtime.entry(name)["kind"] for name in self.main.gateways}
         return {
             "version": 1, "durable_request_ids": True, "oauth_confirmation": True,
-            "gateways": sorted(self.policy.accounts),
-            "native_qmt_gateways": sorted(name for name, venue in self.policy.accounts.items()
-                                          if venue.native_qmt_rules),
+            "gateways": sorted(name for name, kind in gateways.items() if kind in {"qmt", "ctp"}),
+            "native_qmt_gateways": sorted(name for name, kind in gateways.items() if kind == "qmt"),
         }
+
+    def get_trading_permissions(self, gateway, account):
+        runtime = self.main.runtime
+        row = runtime.snapshot()["gateways"].get(gateway, {})
+        if gateway not in self.get_trading_protocol()["gateways"] or row.get("trading_account") != account:
+            return {"ok": False, "code": "GATEWAY_OR_ACCOUNT_FORBIDDEN"}
+        ready = row["state"] == "READY" and row.get("account_initialized") is True
+        if runtime.entry(gateway)["kind"] == "qmt":
+            ready = ready and row.get("trading_ready") is True
+        enabled = runtime.policy.allow_trading
+        halted = self.policy.stop_file.exists()
+        return {"ok": True, "trading_ready": ready, "global_trading_enabled": enabled,
+                "trading_stopped": halted, "actions": {"preview": ready,
+                "submit": enabled and ready and not halted, "cancel": enabled and ready and not halted}}
 
     @staticmethod
     def denied(*args, **kwargs):
         raise PermissionError("SIGNED_TRADING_RPC_REQUIRED")
 
-    def parse(self, action, payload):
+    def parse(self, action, payload, *, executing=False):
         from vnpy.trader.constant import Direction, Exchange, Offset, OrderType
         from vnpy.trader.object import OrderRequest
 
@@ -71,24 +78,15 @@ class TradingGuard:
             intent = Cancel.model_validate(payload)
         else:
             raise ValueError("UNSUPPORTED_ACTION")
-        venue = self.policy.accounts.get(intent.gateway)
-        if venue is None or intent.account != venue.account:
+        permission = self.get_trading_permissions(intent.gateway, intent.account)
+        if not permission["ok"]:
             raise PermissionError("GATEWAY_OR_ACCOUNT_FORBIDDEN")
+        if not permission["actions"][action if executing else "preview"]:
+            raise PermissionError("GATEWAY_TRADING_NOT_READY")
         runtime = self.main.runtime
         entry = runtime.entry(intent.gateway)
         gate = self.main.gateways[intent.gateway]
-        row = runtime.snapshot()["gateways"][intent.gateway]
         qmt = entry.get("kind") == "qmt"
-        enabled = getattr(runtime, "gateway_policies", {}).get(intent.gateway, runtime.policy).allow_trading
-        if (
-            not enabled or not entry.get("enable_trading") or row["state"] != "READY"
-            or qmt and row.get("trading_ready") is not True
-            or action == "submit" and row.get("trading_ready") is False
-        ):
-            raise PermissionError("GATEWAY_TRADING_NOT_READY")
-        source_account = getattr(gate, "source_account", None)
-        if source_account is not None and source_account != intent.account:
-            raise PermissionError("CONNECTED_ACCOUNT_MISMATCH")
         if action == "cancel":
             if qmt:
                 order = next((item for item in gate.execution_view("active_orders")
@@ -115,6 +113,11 @@ class TradingGuard:
         if qmt:
             gate.prepare_order(request)
             gate.check_execution_funds(request)
+        elif (intent.order_type != "LIMIT" or intent.direction not in {"LONG", "SHORT"}
+              or intent.offset not in {"OPEN", "CLOSE", "CLOSETODAY", "CLOSEYESTERDAY"}
+              or intent.volume % 1 or not contract.pricetick
+              or intent.price % type(intent.price)(str(contract.pricetick))):
+            raise ValueError("UNSUPPORTED_CTP_ORDER_PARAMETERS")
         return intent.gateway, request
 
     def preview_trading_intent(self, action, payload):
@@ -134,10 +137,17 @@ class TradingGuard:
             return outcome
         _, _, _, action, payload, _ = json.loads(result[0])
         gate = self.main.gateways.get(payload["gateway"])
-        if gate is None or not hasattr(gate, "reconcile_intent"):
+        if gate is None:
             return outcome
-        identity = "cq" + request_id[:20] if action == "submit" else payload["vt_orderid"].split(".", 1)[1]
-        evidence = gate.reconcile_intent(identity, action)
+        if hasattr(gate, "reconcile_intent"):
+            identity = "cq" + request_id[:20] if action == "submit" else payload["vt_orderid"].split(".", 1)[1]
+            evidence = gate.reconcile_intent(identity, action)
+        else:
+            order_id = outcome.get("vt_orderid")
+            order = self.main.get_order(order_id) if order_id else None
+            if order is None or order.status.name == "SUBMITTING" or action == "cancel" and order.is_active():
+                return outcome
+            evidence = order.status.name, order_id
         if evidence is None:
             return outcome
         state, order_id = evidence
@@ -168,9 +178,8 @@ class TradingGuard:
                 raise ValueError
         except (KeyError, TypeError, ValueError):
             return {"state": "REJECTED", "code": "INVALID_SERVICE_CONFIRMATION"}
-        venue = self.policy.accounts.get(payload.get("gateway"))
-        if venue is None or venue.actors and actor not in venue.actors:
-            return {"state": "REJECTED", "code": "ACTOR_NOT_AUTHORIZED_FOR_VENUE"}
+        if actor != self.policy.trading_subject:
+            return {"state": "REJECTED", "code": "TRADING_SUBJECT_FORBIDDEN"}
         with closing(self.db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute("SELECT message,result FROM operations WHERE id=?", (request_id,)).fetchone()
@@ -185,7 +194,7 @@ class TradingGuard:
                        (request_id, message, "UNKNOWN", json.dumps(unknown)))
 
         try:
-            gateway, request = self.parse(action, payload)
+            gateway, request = self.parse(action, payload, executing=True)
         except (ValueError, PermissionError, ValidationError, KeyError, ArithmeticError):
             result = {"state": "REJECTED", "code": "SERVER_POLICY_REJECTED"}
         else:
@@ -194,10 +203,16 @@ class TradingGuard:
                     if hasattr(self.main.gateways[gateway], "reconcile_intent"):
                         request.reference = "cq" + request_id[:20]
                     vt_orderid = self.main.send_order(request, gateway)
-                    result = {"state": "ACCEPTED", "vt_orderid": vt_orderid} if vt_orderid else unknown
+                    if vt_orderid and self.main.runtime.entry(gateway)["kind"] == "qmt":
+                        result = {"state": "ACCEPTED", "vt_orderid": vt_orderid}
+                    else:
+                        result = unknown | ({"vt_orderid": vt_orderid} if vt_orderid else {})
                 else:
                     self.main.cancel_order(request, gateway)
-                    result = unknown if hasattr(self.main.gateways[gateway], "reconcile_intent") else {"state": "ACCEPTED"}
+                    if self.main.runtime.entry(gateway)["kind"] == "ctp":
+                        result = unknown | {"vt_orderid": payload["vt_orderid"]}
+                    else:
+                        result = unknown if hasattr(self.main.gateways[gateway], "reconcile_intent") else {"state": "ACCEPTED"}
             except Exception:
                 result = unknown
         with closing(self.db()) as db, db:
@@ -212,6 +227,6 @@ class TradingGuard:
 
             reject.__name__ = name
             rpc.register(reject)
-        for method in (self.get_trading_protocol, self.preview_trading_intent,
+        for method in (self.get_trading_protocol, self.get_trading_permissions, self.preview_trading_intent,
                        self.execute_trading_intent, self.get_trading_operation):
             rpc.register(method)

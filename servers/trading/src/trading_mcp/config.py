@@ -68,20 +68,15 @@ class Permissions(Strict):
     read_only: bool = True
     qmt_read_only_preview: bool = False
     allowed_gateways: list[str] = Field(default_factory=list)
-    trading_gateways: list[str] = Field(default_factory=list)
     subscribe: bool = True
     track_trade_history: bool = False
-    trading_accounts: list[str] = Field(default_factory=list)
-    trading_subjects: list[str] = Field(default_factory=list)
-    native_qmt_rules: bool = False
+    trading_subject: str | None = None
     state_file: Path = Field(default_factory=lambda: user_state_path("trading-mcp") / "operations.sqlite3")
 
     @model_validator(mode="after")
     def trading_policy(self):
         if self.qmt_read_only_preview and (not self.read_only or not self.allowed_gateways):
             raise ValueError("QMT read-only previews require an explicit gateway allowlist")
-        if set(self.trading_gateways) - set(self.allowed_gateways):
-            raise ValueError("Trading gateways must also be in the read allowlist")
         return self
 
 
@@ -104,12 +99,11 @@ class Config(Strict):
                 raise ValueError("HTTP requires loopback binding and OAuth")
         if not self.permissions.read_only and (
             self.server.transport != "streamable-http"
-            or not self.permissions.trading_gateways or not self.permissions.trading_accounts
             or (self.order_socket is None) == (self.transaction_key_file is None)
             or (self.order_socket is not None and not self.order_socket.is_absolute())
-            or (self.transaction_key_file is not None and not self.permissions.trading_subjects)
+            or (self.transaction_key_file is not None and not self.permissions.trading_subject)
         ):
-            raise ValueError("Confirmed trading needs OAuth, venue and account binding, and one trusted transport")
+            raise ValueError("Confirmed trading needs OAuth and one trusted transport")
         if self.permissions.read_only and (self.order_socket or self.transaction_key_file):
             raise ValueError("Transaction transports require explicit trading permissions")
         return self
@@ -132,7 +126,7 @@ def load(path: Path | None = None) -> Config:
     if policy_file := os.environ.get("TRADING_MCP_TRADING_POLICY"):
         with Path(policy_file).open("rb") as source:
             overlay = tomllib.load(source)
-        fields = {"trading_accounts", "trading_subjects"}
+        fields = {"trading_subject"}
         if set(overlay) != fields:
             raise ValueError("Invalid host-local Trading MCP venue policy")
         data.setdefault("permissions", {}).update(overlay)
