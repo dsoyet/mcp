@@ -1,6 +1,5 @@
 import ipaddress
 import os
-from decimal import Decimal
 from pathlib import Path
 import tomllib
 from typing import Literal
@@ -75,24 +74,12 @@ class Permissions(Strict):
     trading_accounts: list[str] = Field(default_factory=list)
     trading_subjects: list[str] = Field(default_factory=list)
     native_qmt_rules: bool = False
-    trading_symbols: list[str] = Field(default_factory=list)
-    max_order_volume: Decimal = Field(default=Decimal("0"), ge=0, allow_inf_nan=False)
-    max_order_notional: Decimal = Field(default=Decimal("0"), ge=0, allow_inf_nan=False)
     state_file: Path = Field(default_factory=lambda: user_state_path("trading-mcp") / "operations.sqlite3")
 
     @model_validator(mode="after")
     def trading_policy(self):
         if self.qmt_read_only_preview and (not self.read_only or not self.allowed_gateways):
             raise ValueError("QMT read-only previews require an explicit gateway allowlist")
-        if self.native_qmt_rules:
-            if (self.read_only or not self.trading_gateways or not self.trading_accounts or
-                    self.trading_symbols or self.max_order_volume or self.max_order_notional):
-                raise ValueError("Native QMT rules require explicit venue and account binding without local symbol or size limits")
-        elif not self.read_only and not (
-            self.allowed_gateways and self.trading_accounts and self.trading_symbols
-            and self.max_order_volume > 0 and self.max_order_notional > 0
-        ):
-            raise ValueError("Trading mode requires explicit allowlists and positive limits")
         if set(self.trading_gateways) - set(self.allowed_gateways):
             raise ValueError("Trading gateways must also be in the read allowlist")
         return self
@@ -106,8 +93,6 @@ class Config(Strict):
     market_stale_seconds: int = Field(default=60, ge=1, le=86400)
     oauth: OAuth | None = None
     order_socket: Path | None = None
-    order_gateway: str | None = None
-    order_gateways: tuple[str, ...] = ()
     transaction_key_file: Path | None = None
 
     @model_validator(mode="after")
@@ -117,28 +102,20 @@ class Config(Strict):
         if self.server.transport == "streamable-http":
             if not ipaddress.ip_address(self.server.host).is_loopback or self.oauth is None:
                 raise ValueError("HTTP requires loopback binding and OAuth")
-        if self.order_socket is not None and (
-            not self.order_socket.is_absolute() or self.server.transport != "streamable-http"
-            or not self.allowed_order_gateways
-            or not self.allowed_order_gateways.issubset(self.permissions.allowed_gateways)
-            or not self.permissions.read_only
+        if not self.permissions.read_only and (
+            self.server.transport != "streamable-http"
+            or not self.permissions.trading_gateways or not self.permissions.trading_accounts
+            or (self.order_socket is None) == (self.transaction_key_file is None)
+            or (self.order_socket is not None and not self.order_socket.is_absolute())
+            or (self.transaction_key_file is not None and not self.permissions.trading_subjects)
         ):
-            raise ValueError("Order RPC requires HTTP OAuth, an allowed gateway, and legacy mutations disabled")
-        if self.permissions.qmt_read_only_preview and self.order_socket is not None:
-            raise ValueError("Configure only one order preview route")
-        if self.transaction_key_file is not None and (
-            self.permissions.read_only or self.server.transport != "streamable-http"
-            or self.order_socket is not None or not self.permissions.trading_gateways
-            or not self.permissions.trading_subjects
-        ):
-            raise ValueError("OAuth confirmations require HTTP and an explicit trading gateway allowlist")
-        if self.permissions.native_qmt_rules and self.transaction_key_file is None:
-            raise ValueError("Native QMT rules require scoped OAuth confirmation")
+            raise ValueError("Confirmed trading needs OAuth, venue and account binding, and one trusted transport")
+        if self.permissions.read_only and (self.order_socket or self.transaction_key_file):
+            raise ValueError("Transaction transports require explicit trading permissions")
         return self
 
-    @property
-    def allowed_order_gateways(self) -> set[str]:
-        return set(self.order_gateways) | ({self.order_gateway} if self.order_gateway else set())
+    def transaction_scope(self, operation: str) -> str:
+        return ("trading:" if self.order_socket is not None else "order:") + operation
 
 
 def load(path: Path | None = None) -> Config:
@@ -156,8 +133,6 @@ def load(path: Path | None = None) -> Config:
         with Path(policy_file).open("rb") as source:
             overlay = tomllib.load(source)
         fields = {"trading_accounts", "trading_subjects"}
-        if not data.get("permissions", {}).get("native_qmt_rules"):
-            fields.update({"trading_symbols", "max_order_volume", "max_order_notional"})
         if set(overlay) != fields:
             raise ValueError("Invalid host-local Trading MCP venue policy")
         data.setdefault("permissions", {}).update(overlay)

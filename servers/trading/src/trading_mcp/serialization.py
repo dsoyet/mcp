@@ -8,6 +8,7 @@ IDS = (
     "vt_symbol", "vt_orderid", "vt_tradeid", "vt_positionid", "vt_accountid",
     "source_market", "source_account", "source_currency",
     "trading_day", "time_in_force", "valid_until", "lifecycle_state", "commission", "source_order",
+    "native_symbol", "contract_id", "perm_id",
 )
 SAFE_EXTRA = {
     "exchange_order_id", "client_order_id", "position_side", "source", "uncertain",

@@ -1,14 +1,19 @@
-[server]
-transport = "stdio"
+order_socket = "/run/trading-orders/rpc.sock"
 
-[rpc]
-request_address = "tcp://127.0.0.1:4101"
-language = "en_US"
+[server]
+transport = "streamable-http"
 
 [permissions]
 read_only = false
-allowed_gateways = ["MOCK"]
-trading_accounts = ["test-account"]
-trading_symbols = ["DEMO.LOCAL"]
-max_order_volume = "1"
-max_order_notional = "100"
+allowed_gateways = ["IB_LIVE"]
+trading_gateways = ["IB_LIVE"]
+trading_accounts = ["IB_PRIMARY"]
+
+[oauth]
+issuer = "https://auth.example.org"
+audience = "https://trade.example.org/mcp"
+resource = "https://trade.example.org/mcp"
+client_id = "trading-chatgpt"
+jwks_url = "https://auth.example.org/jwks.json"
+access_scope = "trading:read"
+read_scope_grants = ["status:read", "account:read", "position:read", "market:read", "order:read"]

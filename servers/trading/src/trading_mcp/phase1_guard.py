@@ -1,7 +1,5 @@
 """Optional Phase 1 RPC registration; run this inside Trading Server, never in MCP."""
-from base64 import b64decode
 from contextlib import closing
-from decimal import Decimal
 from hmac import compare_digest
 import json
 import os
@@ -10,47 +8,21 @@ import re
 import sqlite3
 from time import time
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from cryptography.hazmat.primitives.serialization import load_pem_public_key
-from pydantic import Field, ValidationError, model_validator
+from pydantic import Field, ValidationError
 
 from .config import Strict
-from .transactions import Cancel, Order, Positive, approval_message, transaction_mac
+from .transactions import Cancel, Order, approval_message, transaction_mac
 
 
 class Venue(Strict):
     account: str
-    symbols: list[str] = Field(default_factory=list)
-    max_order_volume: Positive | None = None
-    max_order_notional: Positive | None = None
-    actors: list[str] = Field(default_factory=list)
-    native_qmt_rules: bool = False
-
-    @model_validator(mode="after")
-    def restrictions(self):
-        if self.native_qmt_rules:
-            if self.symbols or self.max_order_volume is not None or self.max_order_notional is not None:
-                raise ValueError("Native QMT rules cannot be combined with local symbol or size limits")
-        elif not self.symbols or self.max_order_volume is None or self.max_order_notional is None:
-            raise ValueError("A capped venue requires symbols and positive size limits")
-        return self
+    actors: list[str] = Field(min_length=1)
+    native_qmt_rules: bool = True
 
 
 class Policy(Strict):
-    public_key_file: Path | None = None
-    transaction_key_file: Path | None = None
+    transaction_key_file: Path
     accounts: dict[str, Venue] = Field(min_length=1)
-
-    @model_validator(mode="after")
-    def authentication(self):
-        if bool(self.public_key_file) == bool(self.transaction_key_file):
-            raise ValueError("Configure exactly one transaction authentication mode")
-        if self.transaction_key_file and any(not venue.actors for venue in self.accounts.values()):
-            raise ValueError("OAuth confirmation requires an explicit subject allowlist")
-        if not self.transaction_key_file and any(venue.native_qmt_rules for venue in self.accounts.values()):
-            raise ValueError("Native QMT rules require scoped OAuth confirmation")
-        return self
 
 
 class TradingGuard:
@@ -61,16 +33,9 @@ class TradingGuard:
                for name, venue in self.policy.accounts.items()):
             raise ValueError("Only a QMT gateway can use native QMT rules")
         self.database = database
-        self.key = None
-        self.mac_key = None
-        if self.policy.transaction_key_file:
-            self.mac_key = self.policy.transaction_key_file.read_bytes()
-            if len(self.mac_key) != 32:
-                raise ValueError("Expected a 32-byte transaction service key")
-        else:
-            self.key = load_pem_public_key(self.policy.public_key_file.read_bytes())
-            if not isinstance(self.key, Ed25519PublicKey):
-                raise ValueError("Ed25519 operator public key required")
+        self.mac_key = self.policy.transaction_key_file.read_bytes()
+        if len(self.mac_key) != 32:
+            raise ValueError("Expected a 32-byte transaction service key")
         try:
             os.close(os.open(database, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
         except FileExistsError:
@@ -86,8 +51,7 @@ class TradingGuard:
 
     def get_trading_protocol(self):
         return {
-            "version": 1, "operator_approval": self.key is not None, "durable_request_ids": True,
-            "oauth_confirmation": self.mac_key is not None,
+            "version": 1, "durable_request_ids": True, "oauth_confirmation": True,
             "gateways": sorted(self.policy.accounts),
             "native_qmt_gateways": sorted(name for name, venue in self.policy.accounts.items()
                                           if venue.native_qmt_rules),
@@ -133,11 +97,11 @@ class TradingGuard:
                 order = self.main.get_order(intent.vt_orderid)
             if order is None or order.gateway_name != intent.gateway or not order.is_active():
                 raise ValueError("ACTIVE_ORDER_NOT_FOUND")
-            if not venue.native_qmt_rules and order.vt_symbol not in venue.symbols:
-                raise PermissionError("CONTRACT_FORBIDDEN")
             return intent.gateway, order.create_cancel_request()
         if intent.order_type not in {"LIMIT", "FAK", "FOK"}:
             raise ValueError("UNPRICED_ORDER_UNSUPPORTED")
+        if intent.time_in_force not in {None, "DAY"} or intent.post_only or intent.reduce_only:
+            raise ValueError("UNSUPPORTED_NATIVE_ORDER_FLAGS")
         request = OrderRequest(
             symbol=intent.symbol, exchange=Exchange[intent.exchange],
             direction=Direction[intent.direction], offset=Offset[intent.offset],
@@ -145,17 +109,9 @@ class TradingGuard:
             price=intent.price if qmt else float(intent.price),
             reference=intent.reference,
         )
-        if not venue.native_qmt_rules and request.vt_symbol not in venue.symbols:
-            raise PermissionError("CONTRACT_FORBIDDEN")
         contract = gate.resolve_contract(request.vt_symbol) if qmt else self.main.get_contract(request.vt_symbol)
         if contract is None or contract.gateway_name != intent.gateway:
             raise ValueError("CONTRACT_UNAVAILABLE")
-        if venue.max_order_volume is not None and intent.volume > venue.max_order_volume:
-            raise PermissionError("ORDER_VOLUME_LIMIT")
-        size = Decimal(str(contract.size))
-        if size <= 0 or (venue.max_order_notional is not None
-                         and intent.price * intent.volume * size > venue.max_order_notional):
-            raise PermissionError("ORDER_NOTIONAL_LIMIT")
         if qmt:
             gate.prepare_order(request)
             gate.check_execution_funds(request)
@@ -205,19 +161,13 @@ class TradingGuard:
             ):
                 raise ValueError
             message = approval_message(request_id, actor, action, payload, expires)
-            if self.mac_key is not None:
-                mac = approval.get("mac")
-                if not isinstance(mac, str) or not re.fullmatch("[0-9a-f]{64}", mac) or not compare_digest(
-                    mac, transaction_mac(self.mac_key, message)
-                ):
-                    raise ValueError
-            else:
-                signature = approval.get("signature")
-                if not isinstance(signature, str) or len(signature) != 88:
-                    raise ValueError
-                self.key.verify(b64decode(signature, altchars=b"-_", validate=True), message)
-        except (KeyError, TypeError, ValueError, InvalidSignature):
-            return {"state": "REJECTED", "code": "INVALID_OPERATOR_APPROVAL"}
+            mac = approval.get("mac")
+            if not isinstance(mac, str) or not re.fullmatch("[0-9a-f]{64}", mac) or not compare_digest(
+                mac, transaction_mac(self.mac_key, message)
+            ):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            return {"state": "REJECTED", "code": "INVALID_SERVICE_CONFIRMATION"}
         venue = self.policy.accounts.get(payload.get("gateway"))
         if venue is None or venue.actors and actor not in venue.actors:
             return {"state": "REJECTED", "code": "ACTOR_NOT_AUTHORIZED_FOR_VENUE"}

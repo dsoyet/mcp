@@ -8,7 +8,6 @@ import time
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.rsa import generate_private_key
 import httpx
 import jwt
@@ -42,7 +41,6 @@ class Backend:
         self.lease_state = "live"
         self.history_state = "synchronized_empty"
         self.history_supported = False
-        self.key = Ed25519PrivateKey.generate()
 
     def get_server_status(self):
         row = {
@@ -103,7 +101,7 @@ class Backend:
             if not self.transaction:
                 raise RpcError("RPC_METHOD_UNAVAILABLE")
             return {
-                "version": 1, "operator_approval": True, "durable_request_ids": True,
+                "version": 1, "oauth_confirmation": True, "durable_request_ids": True,
                 "gateways": ["MOCK"],
             }
         if method == "preview_trading_intent":
@@ -111,11 +109,11 @@ class Backend:
         if method == "get_trading_operation":
             return {"state": "ACCEPTED", "vt_orderid": "MOCK.42"} if self.recovered else {"state": "UNKNOWN"}
         if method == "execute_trading_intent":
-            from base64 import urlsafe_b64decode
+            from trading_mcp.transactions import transaction_mac
 
             request_id, action, payload, approval = args
             message = approval_message(request_id, approval["actor"], action, payload, approval["expires"])
-            self.key.public_key().verify(urlsafe_b64decode(approval["signature"]), message)
+            assert approval["mac"] == transaction_mac(bytes(range(32)), message)
             if self.timeout:
                 raise RpcError("RPC_TIMEOUT")
             return {"state": "ACCEPTED", "vt_orderid": "MOCK.42"}
@@ -222,11 +220,14 @@ def test_config(tmp_path, monkeypatch):
 @pytest.mark.parametrize("timeout,recovered,expected", [
     (False, False, "ACCEPTED"), (True, False, "UNKNOWN"), (True, True, "ACCEPTED"),
 ])
-def test_signed_transaction_and_duplicate(tmp_path, timeout, recovered, expected):
-    cfg = Config(permissions={
+def test_confirmed_transaction_and_duplicate(tmp_path, timeout, recovered, expected):
+    key_file = tmp_path / "transport.key"
+    key_file.write_bytes(bytes(range(32)))
+    cfg = Config(server={"transport": "streamable-http"}, oauth=AUTH,
+                 transaction_key_file=key_file, permissions={
         "read_only": False, "state_file": tmp_path / "operations.sqlite3",
         "allowed_gateways": ["MOCK"], "trading_accounts": ["sample"],
-        "trading_symbols": ["DEMO.LOCAL"], "max_order_volume": 2, "max_order_notional": 1000,
+        "trading_gateways": ["MOCK"], "trading_subjects": ["alice"],
     })
     backend = Backend()
     service = Transactions(cfg, Queries(backend, cfg))
@@ -239,19 +240,19 @@ def test_signed_transaction_and_duplicate(tmp_path, timeout, recovered, expected
     backend.recovered = recovered
     operation = service.prepare("submit", order, actor="alice")
     request_id = operation["request_id"]
-    assert service.execute(request_id, "submit", actor="alice")["state"] == "AWAITING_APPROVAL"
+    with pytest.raises(RpcError, match="EXPLICIT_CONFIRMATION_REQUIRED"):
+        service.execute(request_id, "submit", actor="alice")
     with pytest.raises(RpcError, match="NOT_FOUND"):
         service.execute(request_id, "submit", actor="other")
-    with pytest.raises(RpcError, match="APPROVAL_REJECTED"):
-        service.approve(request_id, "wrong", backend.key)
-    service.approve(request_id, operation["digest"], backend.key)
-    assert service.execute(request_id, "submit", actor="alice")["state"] == expected
-    assert service.execute(request_id, "submit", actor="alice")["state"] == expected
+    with pytest.raises(RpcError, match="EXPLICIT_CONFIRMATION_REQUIRED"):
+        service.execute(request_id, "submit", actor="alice", digest="wrong", confirm=True)
+    assert service.execute(request_id, "submit", actor="alice", digest=operation["digest"], confirm=True)["state"] == expected
+    assert service.execute(request_id, "submit", actor="alice", digest=operation["digest"], confirm=True)["state"] == expected
     assert backend.calls.count("execute_trading_intent") == 1
     assert "send_order" not in backend.calls
     cancellation = service.prepare("cancel", Cancel(
         gateway="MOCK", account="sample", vt_orderid="MOCK.42"), actor="alice")
-    assert cancellation["state"] == "AWAITING_APPROVAL"
+    assert cancellation["state"] == "AWAITING_CONFIRMATION"
 
 
 def test_qmt_exact_contract_lookup_search_and_gateway_isolation():
@@ -387,9 +388,12 @@ def test_phase3_scopes_control_order_tools(tmp_path, monkeypatch):
 
     calls = []
 
-    def observe(_client, action, order, token, approval):
-        calls.append((action, token.subject, order.account))
-        return {"ok": True, "can_submit": False}
+    def observe(_client, method, *args, retry=False):
+        calls.append(method)
+        if method == "get_trading_protocol":
+            return {"version": 1, "durable_request_ids": True, "oauth_confirmation": True, "gateways": ["MOCK"]}
+        assert method == "preview_trading_intent" and args[2] == "test"
+        return {"valid": True}
 
     monkeypatch.setattr(OrderClient, "call", observe)
 
@@ -399,11 +403,13 @@ def test_phase3_scopes_control_order_tools(tmp_path, monkeypatch):
             return AccessToken(token=token, client_id="mcp-test", scopes=scopes, subject="test", resource=AUTH["resource"])
 
     mcp = create_server(Config(server={"transport": "streamable-http"}, oauth=AUTH,
-                               permissions={"allowed_gateways": ["MOCK"]}, order_gateway="MOCK",
+                               permissions={"read_only": False, "allowed_gateways": ["MOCK"],
+                                            "trading_gateways": ["MOCK"], "trading_accounts": ["fixture"],
+                                            "state_file": tmp_path / "ops.sqlite3"},
                                order_socket=tmp_path / "orders.sock"), Backend(), Tokens())
-    order = dict(gateway="MOCK", account="fixture", vt_symbol="DEMO.LOCAL", direction="LONG",
+    order = dict(gateway="MOCK", account="fixture", symbol="DEMO", exchange="LOCAL", direction="LONG",
                  offset="OPEN", order_type="LIMIT", price="100", volume="1", time_in_force="GTC",
-                 post_only=False, reduce_only=False, client_order_id="test-intent")
+                 post_only=False, reduce_only=False)
     app = mcp.streamable_http_app()
 
     async def check():
@@ -417,10 +423,9 @@ def test_phase3_scopes_control_order_tools(tmp_path, monkeypatch):
                     return result.json()["result"]
                 denied = await request("preview_order", "readonly", {"order": order})
                 assert denied["structuredContent"]["error"] == "INSUFFICIENT_SCOPE"
-                assert 'scope="mcp:read trading:preview"' in denied["_meta"]["mcp/www_authenticate"][0]
                 assert (await request("preview_order", "preview", {"order": order}))["structuredContent"]["ok"]
-                send = await request("send_order", "preview", {"order": order, "approval": {"expires": 1, "signature": "x"*88}})
+                send = await request("send_order", "preview", {"request_id": "x", "digest": "y", "confirm": True})
                 assert send["structuredContent"]["error"] == "INSUFFICIENT_SCOPE"
 
     asyncio.run(check())
-    assert calls == [("preview", "test", "fixture")]
+    assert calls == ["get_trading_protocol", "preview_trading_intent"]

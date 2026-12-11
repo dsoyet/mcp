@@ -10,16 +10,16 @@ from urllib.parse import urlsplit
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from mcp.types import ToolAnnotations
 from pydantic import Field
 from starlette.responses import JSONResponse
 
 from .auth import Verifier, auth_settings
 from .config import Config, load
-from .order_rpc import Approval, CancelIntent, Label, OrderClient, OrderIntent, Venue
+from .order_rpc import Label, OrderClient
 from .queries import Limit, Queries, error
 from .rpc_client import PhaseOneClient, RpcError
-from .transactions import Order, Cancel, Transactions, operator
+from .transactions import Order, Cancel, Transactions
 
 READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
 SUBSCRIBE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
@@ -38,8 +38,8 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
             signal.signal(signal.SIGINT, handler)
         rpc = PhaseOneClient(config.rpc.request_address, config.rpc.timeout_ms)
     query = Queries(rpc, config)
-    trading = Transactions(config, query) if not config.permissions.read_only else None
-    orders = OrderClient(config.order_socket) if config.order_socket is not None else None
+    order_backend = OrderClient(config.order_socket) if config.order_socket is not None else None
+    trading = Transactions(config, query, order_backend) if not config.permissions.read_only else None
     oauth = {}
     if http:
         authority = urlsplit(config.oauth.resource).netloc
@@ -104,14 +104,6 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
     async def get_gateway_capabilities(gateway: str) -> dict[str, Any]:
         """Return available capability evidence; history may vary by contract."""
         result = await dispatch(("status:read", "market:read"), query.capabilities, gateway)
-        if orders is not None and result.get("ok"):
-            supported = gateway in config.allowed_order_gateways
-            result["orders"] = {
-                "supported": supported, "operator_approval_required": supported,
-                "order_types": ["LIMIT"] if supported else [], "post_only": supported,
-                "reduce_only": "one_way_mode" if supported else False,
-                "effective_permissions_tool": "get_trading_permissions" if supported else None,
-            }
         return result
 
     @app.tool(annotations=READ, structured_output=True)
@@ -234,54 +226,7 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
             """Persistently track a contract for future fill reconciliation. Requires explicit server policy."""
             return await dispatch(("order:read",), query.track_trade_history, gateway, vt_symbol)
 
-    if orders is not None:
-        preview_scopes = [config.oauth.access_scope, "trading:preview"]
-
-        async def order_action(action, intent, approval=None):
-            token = get_access_token()
-            if token is None or not token.subject:
-                return error("AUTHENTICATED_SUBJECT_REQUIRED")
-            if action != "permissions" and "trading:" + action not in token.scopes:
-                return error("INSUFFICIENT_SCOPE")
-            if intent.gateway not in config.allowed_order_gateways:
-                return error("GATEWAY_NOT_CONFIGURED_OR_ALLOWED")
-            try:
-                return await asyncio.to_thread(orders.call, action, intent, token, approval)
-            except RpcError as exc:
-                return error(exc.code)
-
-        @app.tool(annotations=READ, structured_output=True)
-        async def get_trading_permissions(gateway: Label, account: Label) -> dict[str, Any]:
-            """Read effective operations and limits for the authenticated caller and specified account."""
-            return await order_action("permissions", Venue(gateway=gateway, account=account))
-
-        @app.tool(annotations=READ, meta={"securitySchemes": [{"type": "oauth2", "scopes": preview_scopes}]})
-        async def preview_order(order: OrderIntent) -> CallToolResult:
-            """Validate exact limit order parameters locally. Never submits an exchange order."""
-            result = await order_action("preview", order)
-            meta = None
-            content = []
-            if result.get("error") == "INSUFFICIENT_SCOPE":
-                resource = urlsplit(config.oauth.resource)
-                metadata = f"{resource.scheme}://{resource.netloc}/.well-known/oauth-protected-resource{resource.path}"
-                meta = {"mcp/www_authenticate": [
-                    f'Bearer resource_metadata="{metadata}", scope="{" ".join(preview_scopes)}", '
-                    'error="insufficient_scope", error_description="Authorize trading preview"'
-                ]}
-                content = [TextContent(type="text", text="Authorize trading preview to continue.")]
-            return CallToolResult(content=content, structuredContent=result, isError=not result.get("ok"), _meta=meta)
-
-        @app.tool(annotations=TRADE, structured_output=True)
-        async def send_order(order: OrderIntent, approval: Approval) -> dict[str, Any]:
-            """Submit a real limit order with independent operator approval. It can execute and incur fees. Preserve client_order_id when checking an uncertain result."""
-            return await order_action("submit", order, approval)
-
-        @app.tool(annotations=TRADE, structured_output=True)
-        async def cancel_order(order: CancelIntent, approval: Approval) -> dict[str, Any]:
-            """Request cancellation of a real active order with independent approval. Fills can occur before the exchange confirms cancellation."""
-            return await order_action("cancel", order, approval)
-
-    elif config.permissions.qmt_read_only_preview:
+    if config.permissions.qmt_read_only_preview:
         @app.tool(annotations=READ, structured_output=True)
         async def get_trading_permissions(gateway: Label, account: Label) -> dict[str, Any]:
             """Read the effective permission boundary for read-only QMT access."""
@@ -300,7 +245,9 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
     elif trading is not None:
         def trading_subject_allowed():
             token = get_access_token()
-            return trading.key is None or (token is not None and token.subject in config.permissions.trading_subjects)
+            return token is not None and bool(token.subject) and (
+                not config.permissions.trading_subjects or token.subject in config.permissions.trading_subjects
+            )
 
         def trading_meta(scope):
             if config.oauth is None:
@@ -309,8 +256,10 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
 
         @app.tool(annotations=READ, structured_output=True)
         async def get_trading_permissions(gateway: Label, account: Label) -> dict[str, Any]:
-            def permissions():
+            def permissions(*, actor):
                 trading.check_venue(gateway, account)
+                if order_backend is not None:
+                    return order_backend.call("get_trading_permissions", gateway, account, actor, list(scopes))
                 trading.backend(gateway)
                 capabilities = query.capabilities(gateway).get("orders", {})
                 if not isinstance(capabilities, dict):
@@ -319,45 +268,44 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
                 ready = capabilities.get("trading_ready")
                 return {"ok": True, "gateway": gateway, "account": account,
                         "trading_enabled": enabled, "trading_ready": ready,
-                        "operator_approval_required": trading.key is None,
-                        "explicit_confirmation_required": trading.key is not None,
-                        "actions": {name: f"order:{name}" in scopes and ready is not False and enabled is not False
+                        "explicit_confirmation_required": True,
+                        "actions": {name: config.transaction_scope(name) in scopes and ready is not False and enabled is not False
                                     for name in ("preview", "submit", "cancel")}}
 
             token = get_access_token()
             scopes = token.scopes if token else ()
             if not trading_subject_allowed():
                 return error("TRADING_SUBJECT_FORBIDDEN")
-            return await dispatch(("order:read",), permissions)
+            return await dispatch(("order:read",), permissions, subject=True)
 
-        @app.tool(annotations=SUBSCRIBE, structured_output=True, meta=trading_meta("order:preview"))
+        @app.tool(annotations=SUBSCRIBE, structured_output=True, meta=trading_meta(config.transaction_scope("preview")))
         async def preview_order(order: Order) -> dict[str, Any]:
-            """Prepare an order intent for independent operator approval. This never submits an order."""
+            """Preview exact order parameters without submitting an order."""
             if not trading_subject_allowed():
                 return error("TRADING_SUBJECT_FORBIDDEN")
-            return await dispatch(("order:preview",), trading.prepare, "submit", order, subject=True)
+            return await dispatch((config.transaction_scope("preview"),), trading.prepare, "submit", order, subject=True)
 
-        @app.tool(annotations=SUBSCRIBE, structured_output=True, meta=trading_meta("order:preview"))
+        @app.tool(annotations=SUBSCRIBE, structured_output=True, meta=trading_meta(config.transaction_scope("preview")))
         async def preview_cancel(order: Cancel) -> dict[str, Any]:
-            """Prepare a cancellation intent for independent operator approval."""
+            """Preview cancellation of a specific order without requesting cancellation."""
             if not trading_subject_allowed():
                 return error("TRADING_SUBJECT_FORBIDDEN")
-            return await dispatch(("order:preview",), trading.prepare, "cancel", order, subject=True)
+            return await dispatch((config.transaction_scope("preview"),), trading.prepare, "cancel", order, subject=True)
 
-        @app.tool(annotations=TRADE, structured_output=True, meta=trading_meta("order:submit"))
+        @app.tool(annotations=TRADE, structured_output=True, meta=trading_meta(config.transaction_scope("submit")))
         async def send_order(request_id: str, digest: str | None = None, confirm: bool = False) -> dict[str, Any]:
             """Execute the previewed action once. With OAuth, supply its digest and set confirm only after the user's explicit confirmation."""
             if not trading_subject_allowed():
                 return error("TRADING_SUBJECT_FORBIDDEN")
-            return await dispatch(("order:submit",), trading.execute, request_id, "submit",
+            return await dispatch((config.transaction_scope("submit"),), trading.execute, request_id, "submit",
                                   digest=digest, confirm=confirm, subject=True)
 
-        @app.tool(annotations=TRADE, structured_output=True, meta=trading_meta("order:cancel"))
+        @app.tool(annotations=TRADE, structured_output=True, meta=trading_meta(config.transaction_scope("cancel")))
         async def cancel_order(request_id: str, digest: str | None = None, confirm: bool = False) -> dict[str, Any]:
             """Execute the previewed action once. With OAuth, supply its digest and set confirm only after the user's explicit confirmation."""
             if not trading_subject_allowed():
                 return error("TRADING_SUBJECT_FORBIDDEN")
-            return await dispatch(("order:cancel",), trading.execute, request_id, "cancel",
+            return await dispatch((config.transaction_scope("cancel"),), trading.execute, request_id, "cancel",
                                   digest=digest, confirm=confirm, subject=True)
 
         @app.tool(annotations=READ, structured_output=True)
@@ -372,18 +320,9 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path)
-    parser.add_argument("command", choices=["serve", "show", "approve"], nargs="?", default="serve")
-    parser.add_argument("request_id", nargs="?")
-    parser.add_argument("--digest")
-    parser.add_argument("--signing-key", type=Path)
     args = parser.parse_args()
     config = load(args.config)
-    if args.command == "serve":
-        create_server(config).run(transport=config.server.transport)
-    else:
-        if config.permissions.read_only or not args.request_id:
-            parser.error("Trading mode and request ID are required")
-        operator(config, args.command, args.request_id, args.digest, args.signing_key)
+    create_server(config).run(transport=config.server.transport)
 
 
 if __name__ == "__main__":

@@ -26,17 +26,6 @@ Set `rpc.language` to match Phase 1, including its locale for enum pickles. MCP 
 
 ## Transaction lifecycle
 
-The authenticated Portfolio order RPC is enabled with `order_socket` and
-`order_gateway` on the HTTP OAuth deployment. The scoped tools are
-`get_trading_permissions`, `preview_order`, `send_order` and `cancel_order`.
-Choose the gateway and account explicitly. Price and volume must be decimal
-strings and Post Only and Reduce Only must be supplied explicitly. Preview
-requires `trading:preview`. Mutation tools also require the corresponding
-`trading:submit` or `trading:cancel` grant and independent operator approval.
-An `UNKNOWN` result must be reconciled under the same `client_order_id`.
-The capability response describes venue support. Use `get_trading_permissions`
-to inspect effective authorization before preparing an intent.
+The configured OAuth client grants independent preview, submit and cancel scopes. Use get_trading_permissions to inspect the effective gateway/account policy. preview_order and preview_cancel return the exact normalized intent, a request ID, digest and expiry. The trusted client prompts the user and calls send_order or cancel_order with the same preview ID, digest and confirm=true only after consent. A different order requires a new preview.
 
-Deployments without an order socket can opt into the older [Phase 1 approval workflow](../../docs/transaction-protocol.md). The legacy read-only setting disables that workflow.
-
-An operator uses `trading-mcp --config CONFIG show REQUEST_ID` to inspect the exact intent, then `trading-mcp --config CONFIG approve REQUEST_ID --digest DIGEST --signing-key FILE`. Run these through the operator account with authorized access to the private state database and Ed25519 signing key. The key is not configured in MCP or delivered by an MCP tool. A request times out as UNKNOWN and is not submitted automatically again. ACCEPTED means the backend received the request, not that an order filled.
+get_operation_status reads the durable operation record. An unknown result is reconciled with broker evidence under the same ID. The service does not resend it. Native execution rules, limits and cancellation permissions are enforced by the broker adapter. See the [transaction protocol](../../docs/transaction-protocol.md).
