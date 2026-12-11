@@ -400,7 +400,7 @@ class Queries:
             "income_history": capability,
             "source": "phase1_status_and_contract_metadata",
         }
-        if status["kind"] == "qmt":
+        if status["kind"] in {"qmt", "ib"}:
             result["orders"] = self.rpc.call("get_gateway_capabilities", gateway, retry=True)
         return result
 
