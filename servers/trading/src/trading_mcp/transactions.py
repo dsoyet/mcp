@@ -145,7 +145,7 @@ class Transactions:
         state = result.get("state") if isinstance(result, dict) else None
         if state in {"ACCEPTED", "REJECTED"}:
             details = {
-                k: result[k] for k in ("vt_orderid", "code")
+                k: result[k] for k in ("vt_orderid", "code", "broker_state")
                 if isinstance(result.get(k), str) and len(result[k]) <= 160
             }
             with self.db() as db:
