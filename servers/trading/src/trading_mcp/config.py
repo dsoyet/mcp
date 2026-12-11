@@ -107,6 +107,7 @@ class Config(Strict):
     oauth: OAuth | None = None
     order_socket: Path | None = None
     order_gateway: str | None = None
+    order_gateways: tuple[str, ...] = ()
     transaction_key_file: Path | None = None
 
     @model_validator(mode="after")
@@ -118,7 +119,8 @@ class Config(Strict):
                 raise ValueError("HTTP requires loopback binding and OAuth")
         if self.order_socket is not None and (
             not self.order_socket.is_absolute() or self.server.transport != "streamable-http"
-            or not self.order_gateway or self.order_gateway not in self.permissions.allowed_gateways
+            or not self.allowed_order_gateways
+            or not self.allowed_order_gateways.issubset(self.permissions.allowed_gateways)
             or not self.permissions.read_only
         ):
             raise ValueError("Order RPC requires HTTP OAuth, an allowed gateway, and legacy mutations disabled")
@@ -133,6 +135,10 @@ class Config(Strict):
         if self.permissions.native_qmt_rules and self.transaction_key_file is None:
             raise ValueError("Native QMT rules require scoped OAuth confirmation")
         return self
+
+    @property
+    def allowed_order_gateways(self) -> set[str]:
+        return set(self.order_gateways) | ({self.order_gateway} if self.order_gateway else set())
 
 
 def load(path: Path | None = None) -> Config:

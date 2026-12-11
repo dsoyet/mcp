@@ -105,7 +105,7 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
         """Return available capability evidence; history may vary by contract."""
         result = await dispatch(("status:read", "market:read"), query.capabilities, gateway)
         if orders is not None and result.get("ok"):
-            supported = gateway == config.order_gateway
+            supported = gateway in config.allowed_order_gateways
             result["orders"] = {
                 "supported": supported, "operator_approval_required": supported,
                 "order_types": ["LIMIT"] if supported else [], "post_only": supported,
@@ -243,7 +243,7 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
                 return error("AUTHENTICATED_SUBJECT_REQUIRED")
             if action != "permissions" and "trading:" + action not in token.scopes:
                 return error("INSUFFICIENT_SCOPE")
-            if intent.gateway != config.order_gateway:
+            if intent.gateway not in config.allowed_order_gateways:
                 return error("GATEWAY_NOT_CONFIGURED_OR_ALLOWED")
             try:
                 return await asyncio.to_thread(orders.call, action, intent, token, approval)

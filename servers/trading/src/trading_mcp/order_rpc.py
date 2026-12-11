@@ -22,11 +22,11 @@ class Venue(Strict):
 class OrderIntent(Venue):
     vt_symbol: Label
     direction: Literal["LONG", "SHORT"]
-    offset: Literal["OPEN", "CLOSE"]
+    offset: Literal["NONE", "OPEN", "CLOSE"]
     order_type: Literal["LIMIT"]
     price: Exact
     volume: Exact
-    time_in_force: Literal["GTC", "GTX"]
+    time_in_force: Literal["DAY", "GTC", "GTX"]
     post_only: StrictBool
     reduce_only: StrictBool
     client_order_id: Label
