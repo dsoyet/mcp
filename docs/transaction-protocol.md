@@ -6,4 +6,4 @@ Preview stores the immutable payload and a five-minute expiry. The digest covers
 
 OVH sends the same preview/execute/status workflow through the local Unix Socket. The backend checks SO_PEERCRED against the dedicated MCP user. Shanghai uses the existing service HMAC over the same message on the private CS89 link. The HMAC authenticates the service and payload, not the user.
 
-Legacy mutation RPC calls are rejected on configured trading deployments. Shanghai keeps its current QMT account and order scopes. The OVH Portfolio account retains preview only. Native broker rules apply after account and operation authentication.
+Legacy mutation RPC calls are rejected on confirmed-trading deployments. Each regional OAuth client grants preview, submit and cancel scopes for the single owner across the accounts reached by that connector. Trading Server discovers and verifies native account bindings. Connected accounts inherit the instance-wide live policy and stop switch. Gateway and account are part of the confirmed payload. Native broker rules determine the available order types and cancellation rights.
