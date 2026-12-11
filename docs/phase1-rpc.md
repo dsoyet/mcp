@@ -15,4 +15,4 @@ Phase 1 按全局 vt_symbol 缓存合约和 Tick，记录跨 Gateway 的标识�
 
 两端应使用一样的 vn.py 版本和 gettext 语言。ZeroMQ REQ/PUB 使用 pickle，跨主机部署通过受信的 SSH 隧道连接回环地址。MCP 不启动 MainEngine、OmsEngine、EventEngine 或本地 Gateway。
 
-默认只读工具可直接连接现有生产节点。逐单授权通过 [Phase 1 兼容补丁](../deploy/phase1-rpc.patch) 注册。两端都持久化同一请求 ID，超时后优先从后端记录找回结果。未匹配到确定记录时保持未知状态。
+默认只读工具可直接连接现有生产节点。交易部署由 Trading Server 注册[确认协议](transaction-protocol.md)，并关闭原生交易直通入口。两端持久化同一请求 ID，超时后从后端记录查找结果。缺少确定的交易所证据时保持未知状态。

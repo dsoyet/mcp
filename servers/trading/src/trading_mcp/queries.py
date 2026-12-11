@@ -420,7 +420,7 @@ class Queries:
         preview = self.rpc.call("preview_qmt_intent", "permissions", {"gateway": gateway, "account": account}, retry=True)
         return {"ok": True, "gateway": gateway, "account": account,
                 "actions": {"preview": preview.get("valid") is True, "submit": False, "cancel": False},
-                "operator_approval_required": True, "capabilities": capability["orders"]}
+                "explicit_confirmation_required": True, "capabilities": capability["orders"]}
 
     def income_capability(self, gateway):
         try:
