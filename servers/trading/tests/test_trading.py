@@ -262,11 +262,11 @@ def test_strategy_capabilities_are_bounded_read_only_and_gateway_scoped():
             state["gateways"]["MOCK"] = dict(
                 state["gateways"]["MOCK"], kind="binance_portfolio", authenticated=True,
                 trading_account="alias", strategy=dict(execution_enabled=True, types=["LIMIT", "MARKET"],
-                                                       sides=["LONG:OPEN", "SHORT:CLOSE"]),
+                                                       post_only=True, reduce_only=False, time_in_force=["GTX"]),
             )
             state["gateways"]["SECOND"] = dict(
                 state["gateways"]["SECOND"], kind="ctp", state="CONNECTING", trading_account="stale",
-                strategy=dict(execution_enabled=True, types=["LIMIT"], sides=["LONG:OPEN"]),
+                strategy=dict(execution_enabled=True, types=["LIMIT"]),
             )
             return state
 
@@ -275,10 +275,10 @@ def test_strategy_capabilities_are_bounded_read_only_and_gateway_scoped():
     summary = query.strategy_capabilities()
     assert not summary["items"] and "DEMO.LOCAL" not in str(summary)
     first, second = summary["gateways"].values()
-    assert first["account"] == "alias" and first["trading"] and "cancel" in first["permissions"]
-    assert first["order_types"] == ["LIMIT", "MARKET"] and first["sides"] == ["LONG:OPEN", "SHORT:CLOSE"]
+    assert first["account"] == "alias" and first["trading"] and first["post_only"]
+    assert first["order_types"] == ["LIMIT", "MARKET"] and first["time_in_force"] == ["GTX"]
     assert second["execution_enabled"] and not second["trading"] and second["account"] is None
-    assert "submit" not in second["permissions"]
+    assert "permissions" not in first and "sides" not in first and second["post_only"] is None
     assert query.strategy_capabilities(search="  ")["items"] == []
     result = query.strategy_capabilities(search="future", limit=1)
     assert result["total_in_snapshot"] == 2 and len(result["items"]) == 1

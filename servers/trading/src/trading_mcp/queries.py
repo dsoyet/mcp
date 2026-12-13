@@ -250,21 +250,17 @@ class Queries:
         for name, observed in state["gateways"].items():
             status = snaps.get(name, {}).get("status", observed)
             policy = status.get("strategy") or {}
-            ready = (policy and status.get("state") == "READY" and status.get("authenticated")
+            ready = (status.get("state") == "READY" and status.get("authenticated")
                      and status.get("account_initialized") and status.get("trading_account"))
             execution = policy.get("execution_enabled")
             trading = bool(ready and execution is True and state["readonly"] is False
                            and status.get("trading_ready", True) and status.get("trading_enabled", True))
-            permissions = ["market.read", "account.read"]
-            if ready:
-                permissions.extend(["position.read", "order.read", "trade.read"])
-            if trading:
-                permissions.extend(["submit", "cancel"])
             gateways[name] = {
                 "gateway": name, "kind": status.get("kind"), "state": status.get("state"),
                 "account": status["trading_account"] if ready else None,
-                "execution_enabled": execution, "trading": trading, "permissions": permissions,
-                "order_types": policy.get("types", []), "sides": policy.get("sides", []),
+                "execution_enabled": execution, "trading": trading,
+                "order_types": policy.get("types", []), "time_in_force": policy.get("time_in_force"),
+                "post_only": policy.get("post_only"), "reduce_only": policy.get("reduce_only"),
             }
         result = {"ok": True, "recorded_at": state["recorded_at"], "gateways": gateways,
                   "failures": failures, "items": [], "next_cursor": None}

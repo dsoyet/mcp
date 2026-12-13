@@ -109,9 +109,8 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
     @app.tool(annotations=READ, structured_output=True)
     async def get_strategy_capabilities(gateway: str | None = None, search: str | None = None,
                                         limit: Limit = 20, cursor: str | None = None) -> dict[str, Any]:
-        """Discover Strategy Server gateways, live switch and declaration rules. Without search, summaries only.
-        Search by contract name, code or vt_symbol for paged matches. Use the matching gateway's account and
-        sides. Null increments or minimums are unknown. This read does not grant trading permission.
+        """Discover regional gateways and native order options. Without search, summaries only.
+        Search by contract name, code or vt_symbol. Null means unknown.
         """
         return await dispatch(("status:read", "market:read", "account:read"),
                               query.strategy_capabilities, gateway, search, limit, cursor)
