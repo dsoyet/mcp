@@ -1,5 +1,6 @@
 import base64
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from time import monotonic, sleep
 import hashlib
 import json
@@ -68,6 +69,36 @@ def page(rows, limit, token, fingerprint):
     }
 
 
+def strategy_contract(item, kind):
+    def positive(*fields):
+        for key in fields:
+            raw = value(item, key)
+            if raw is None:
+                raw = (value(item, "extra") or {}).get(key)
+            try:
+                number = Decimal(str(raw))
+            except InvalidOperation:
+                continue
+            if number.is_finite() and 0 < number <= Decimal("1e12") and number.adjusted() >= -28:
+                return format(number, "f")
+        return None
+
+    # vn.py's default min_volume is not proof of a venue lot or increment.
+    minimum = positive("minimum_quantity", "min_qty", "minQty", "minSize")
+    if minimum is None and kind in {"binance_spot", "binance_portfolio", "ib"}:
+        minimum = positive("min_volume")
+    step = positive("quantity_step", "volume_step", "stepSize", "sizeIncrement")
+    if step is None and kind in {"qmt", "ctp"}:
+        step = "1"  # Integer shares/contracts required by the adapter.
+    symbol = value(item, "vt_symbol")
+    return {
+        "gateway": value(item, "gateway_name"), "vt_symbol": symbol, "name": value(item, "name"),
+        "valid_strategy_symbol": bool(re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Z0-9]+", symbol or "")),
+        "price_tick": positive("pricetick", "price_tick", "minTick"),
+        "quantity_step": step, "minimum_quantity": minimum,
+    }
+
+
 class Queries:
     def __init__(self, client, config):
         self.rpc = client
@@ -103,8 +134,8 @@ class Queries:
         return state, result, failures
 
     def view(self, table, gateway=None, account=None, contract=None, exchange=None,
-             search=None, identity=None, limit=50, token=None):
-        state, snaps, failures = self.snapshots(gateway)
+             search=None, identity=None, limit=50, token=None, *, snapshots=None, project=serialize):
+        state, snaps, failures = snapshots or self.snapshots(gateway)
         rows, observed = [], {}
         has_data_sources = table in POSITION_TABLES and (
             state.get("oms_snapshot_store") is not None
@@ -186,7 +217,7 @@ class Queries:
             }))
         fingerprint = hashlib.sha256(json.dumps(fingerprint_parts, sort_keys=True).encode()).hexdigest()
         result = page(rows, limit, token, fingerprint)
-        result["items"] = [serialize(item) for item in result["items"]]
+        result["items"] = [project(item) for item in result["items"]]
         response = {
             "ok": True, "source": "oms_cache", "instance_id": state["instance_id"],
             "recorded_at": state["recorded_at"], "gateways": observed, "failures": failures,
@@ -208,6 +239,44 @@ class Queries:
                     "gateway_status", "sync_complete", "data_at", "snapshot_at", "snapshot_age_seconds", "trading_day",
                 )})
         return response
+
+    def strategy_capabilities(self, gateway=None, search=None, limit=20, token=None):
+        search = (search or "").strip()
+        if not search and token:
+            raise RpcError("INVALID_OR_STALE_CURSOR")
+        snapshots = self.snapshots(gateway)
+        state, snaps, failures = snapshots
+        gateways = {}
+        for name, observed in state["gateways"].items():
+            status = snaps.get(name, {}).get("status", observed)
+            policy = status.get("strategy") or {}
+            ready = (policy and status.get("state") == "READY" and status.get("authenticated")
+                     and status.get("account_initialized") and status.get("trading_account"))
+            execution = policy.get("execution_enabled")
+            trading = bool(ready and execution is True and state["readonly"] is False
+                           and status.get("trading_ready", True) and status.get("trading_enabled", True))
+            permissions = ["market.read", "account.read"]
+            if ready:
+                permissions.extend(["position.read", "order.read", "trade.read"])
+            if trading:
+                permissions.extend(["submit", "cancel"])
+            gateways[name] = {
+                "gateway": name, "kind": status.get("kind"), "state": status.get("state"),
+                "account": status["trading_account"] if ready else None,
+                "execution_enabled": execution, "trading": trading, "permissions": permissions,
+                "order_types": policy.get("types", []), "sides": policy.get("sides", []),
+            }
+        result = {"ok": True, "recorded_at": state["recorded_at"], "gateways": gateways,
+                  "failures": failures, "items": [], "next_cursor": None}
+        if search:
+            def project(item):
+                return strategy_contract(item, gateways[value(item, "gateway_name")]["kind"])
+
+            matches = self.view("contracts", gateway, search=search, limit=limit, token=token,
+                                snapshots=snapshots, project=project)
+            for key in ("items", "total_in_snapshot", "next_cursor"):
+                result[key] = matches[key]
+        return result
 
     def gateway_snapshot(self, gateway, limit=10):
         state, snaps, failures = self.snapshots(gateway)

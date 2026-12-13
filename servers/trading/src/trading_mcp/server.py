@@ -107,6 +107,16 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
         return result
 
     @app.tool(annotations=READ, structured_output=True)
+    async def get_strategy_capabilities(gateway: str | None = None, search: str | None = None,
+                                        limit: Limit = 20, cursor: str | None = None) -> dict[str, Any]:
+        """Discover Strategy Server gateways, live switch and declaration rules. Without search, summaries only.
+        Search by contract name, code or vt_symbol for paged matches. Use the matching gateway's account and
+        sides. Null increments or minimums are unknown. This read does not grant trading permission.
+        """
+        return await dispatch(("status:read", "market:read", "account:read"),
+                              query.strategy_capabilities, gateway, search, limit, cursor)
+
+    @app.tool(annotations=READ, structured_output=True)
     async def get_gateway_snapshot(gateway: str, limit_per_table: Limit = 10) -> dict[str, Any]:
         """Read a bounded atomic OMS snapshot with table counts and sync flags."""
         return await dispatch(

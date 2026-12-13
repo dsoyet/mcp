@@ -254,6 +254,47 @@ def test_confirmed_transaction_and_duplicate(tmp_path, timeout, recovered, expec
     assert cancellation["state"] == "AWAITING_CONFIRMATION"
 
 
+def test_strategy_capabilities_are_bounded_read_only_and_gateway_scoped():
+    class Regional(Backend):
+        def get_server_status(self):
+            state = super().get_server_status()
+            state["readonly"] = False
+            state["gateways"]["MOCK"] = dict(
+                state["gateways"]["MOCK"], kind="binance_portfolio", authenticated=True,
+                trading_account="alias", strategy=dict(execution_enabled=True, types=["LIMIT", "MARKET"],
+                                                       sides=["LONG:OPEN", "SHORT:CLOSE"]),
+            )
+            state["gateways"]["SECOND"] = dict(
+                state["gateways"]["SECOND"], kind="ctp", state="CONNECTING", trading_account="stale",
+                strategy=dict(execution_enabled=True, types=["LIMIT"], sides=["LONG:OPEN"]),
+            )
+            return state
+
+    backend = Regional()
+    query = Queries(backend, Config())
+    summary = query.strategy_capabilities()
+    assert not summary["items"] and "DEMO.LOCAL" not in str(summary)
+    first, second = summary["gateways"].values()
+    assert first["account"] == "alias" and first["trading"] and "cancel" in first["permissions"]
+    assert first["order_types"] == ["LIMIT", "MARKET"] and first["sides"] == ["LONG:OPEN", "SHORT:CLOSE"]
+    assert second["execution_enabled"] and not second["trading"] and second["account"] is None
+    assert "submit" not in second["permissions"]
+    assert query.strategy_capabilities(search="  ")["items"] == []
+    result = query.strategy_capabilities(search="future", limit=1)
+    assert result["total_in_snapshot"] == 2 and len(result["items"]) == 1
+    assert result["items"][0]["minimum_quantity"] == "1"
+    assert result["items"][0]["quantity_step"] is None
+    next_page = query.strategy_capabilities(search="future", limit=1, token=result["next_cursor"])
+    assert next_page["items"][0]["gateway"] == "SECOND"
+    assert next_page["items"][0]["minimum_quantity"] is None
+    assert next_page["items"][0]["quantity_step"] == "1"
+    assert not query.strategy_capabilities("MOCK", "missing")["items"]
+    scoped = Queries(backend, Config(permissions={"allowed_gateways": ["SECOND"]}))
+    with pytest.raises(RpcError, match="GATEWAY_NOT_CONFIGURED_OR_ALLOWED"):
+        scoped.strategy_capabilities("MOCK")
+    assert set(backend.calls) == {"get_server_status", "get_gateway_snapshot"}
+
+
 def test_qmt_exact_contract_lookup_search_and_gateway_isolation():
     class WithQmt(Backend):
         def get_server_status(self):
@@ -272,6 +313,10 @@ def test_qmt_exact_contract_lookup_search_and_gateway_isolation():
     query = Queries(backend, Config())
     assert query.contract("SECOND", "510300.SSE").vt_symbol == "510300.SSE"
     for hint in ("510300.SH", "510300.SSE", "510300"):
+        matches = query.strategy_capabilities("SECOND", hint)
+        assert matches["items"] == [dict(gateway="SECOND", vt_symbol="510300.SSE", name="fixture",
+                                          valid_strategy_symbol=True, price_tick="0.001",
+                                          quantity_step="1", minimum_quantity=None)]
         view = query.view("contracts", "SECOND", search=hint)
         assert [item["vt_symbol"] for item in view["items"]] == ["510300.SSE"]
     assert query.view("contracts", "SECOND", search="950000.SZ")["items"] == []
@@ -312,6 +357,9 @@ def test_native_rpc_reconnect_and_stdio(tmp_path):
                 tools = {tool.name: tool for tool in (await session.list_tools()).tools}
                 assert "send_order" not in tools and "cancel_order" not in tools
                 assert tools["get_positions"].annotations.readOnlyHint
+                assert tools["get_strategy_capabilities"].annotations.readOnlyHint
+                info = await session.call_tool("get_strategy_capabilities", {"gateway": "MOCK", "search": "Demo"})
+                assert info.structuredContent["items"][0]["vt_symbol"] == "DEMO.LOCAL"
                 result = await session.call_tool("get_positions", {"gateway": "MOCK"})
                 assert not result.isError
                 assert result.structuredContent["items"][0]["volume"] == 2
@@ -376,6 +424,9 @@ def test_streamable_http_auth_and_scopes():
                 headers["Authorization"] = "Bearer fixture"
                 forbidden = await client.post("/mcp", json=body, headers=headers)
                 assert forbidden.json().get("result", {}).get("structuredContent", {}).get("error") == "INSUFFICIENT_SCOPE", forbidden.text
+                body["params"]["name"] = "get_strategy_capabilities"
+                refused = await client.post("/mcp", json=body, headers=headers)
+                assert refused.json()["result"]["structuredContent"]["error"] == "INSUFFICIENT_SCOPE"
                 body["params"]["name"] = "list_gateways"
                 allowed = await client.post("/mcp", json=body, headers=headers)
                 assert "MOCK" in allowed.json()["result"]["structuredContent"]["gateways"]
