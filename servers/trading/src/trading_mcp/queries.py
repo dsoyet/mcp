@@ -9,6 +9,7 @@ from typing import Annotated
 
 from pydantic import Field
 
+from .release import runtime_release
 from .rpc_client import RpcError
 from .serialization import serialize
 
@@ -101,6 +102,7 @@ def strategy_contract(item, kind):
 
 class Queries:
     def __init__(self, client, config):
+        self.release = runtime_release()
         self.rpc = client
         self.config = config
 
@@ -111,6 +113,7 @@ class Queries:
         if gateway is not None and gateway not in rows:
             raise RpcError("GATEWAY_NOT_CONFIGURED_OR_ALLOWED")
         return {
+            **self.release,
             "source_commit": raw.get("source_commit"),
             "environment_version": raw.get("environment_version"),
             "deployed_at": raw.get("deployed_at"),

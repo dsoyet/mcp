@@ -361,6 +361,8 @@ def test_native_rpc_reconnect_and_stdio(tmp_path):
                 assert tools["get_positions"].annotations.readOnlyHint
                 assert tools["get_strategy_capabilities"].annotations.readOnlyHint
                 status = (await session.call_tool("get_server_status", {})).structuredContent
+                assert {"mcp_source_commit", "mcp_environment_version", "mcp_deployed_at"} <= status.keys()
+                assert status["mcp_deployed_at"] is None
                 assert status["source_commit"] == "a" * 40
                 assert status["environment_version"] == "python-test"
                 assert status["deployed_at"] == "2025-12-31T23:00:00+00:00"
