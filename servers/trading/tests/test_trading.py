@@ -48,6 +48,8 @@ class Backend:
             "contracts_seen": True, "account_initialized": True, "positions_initialized": True, "network": True,
         }
         return {
+            "source_commit": "a" * 40, "environment_version": "python-test",
+            "deployed_at": "2025-12-31T23:00:00+00:00",
             "instance_id": self.instance, "recorded_at": "2026-01-01T00:00:00+00:00",
             "readonly": True, "rpc_active": True, "gateways": {"MOCK": row, "SECOND": row},
         }
@@ -358,6 +360,10 @@ def test_native_rpc_reconnect_and_stdio(tmp_path):
                 assert "send_order" not in tools and "cancel_order" not in tools
                 assert tools["get_positions"].annotations.readOnlyHint
                 assert tools["get_strategy_capabilities"].annotations.readOnlyHint
+                status = (await session.call_tool("get_server_status", {})).structuredContent
+                assert status["source_commit"] == "a" * 40
+                assert status["environment_version"] == "python-test"
+                assert status["deployed_at"] == "2025-12-31T23:00:00+00:00"
                 info = await session.call_tool("get_strategy_capabilities", {"gateway": "MOCK", "search": "Demo"})
                 assert info.structuredContent["items"][0]["vt_symbol"] == "DEMO.LOCAL"
                 result = await session.call_tool("get_positions", {"gateway": "MOCK"})

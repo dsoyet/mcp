@@ -111,6 +111,9 @@ class Queries:
         if gateway is not None and gateway not in rows:
             raise RpcError("GATEWAY_NOT_CONFIGURED_OR_ALLOWED")
         return {
+            "source_commit": raw.get("source_commit"),
+            "environment_version": raw.get("environment_version"),
+            "deployed_at": raw.get("deployed_at"),
             "instance_id": raw["instance_id"], "recorded_at": raw.get("recorded_at"),
             "readonly": raw.get("readonly"), "rpc_active": raw.get("rpc_active"),
             "oms_snapshot_store": (raw.get("oms_snapshots") or {}).get("state"),
