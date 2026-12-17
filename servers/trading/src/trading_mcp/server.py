@@ -191,6 +191,11 @@ def create_server(config: Config, rpc=None, verifier=None) -> FastMCP:
         return await dispatch(("market:read",), query.view, "contracts", gateway, exchange=exchange, limit=limit, token=cursor)
 
     @app.tool(annotations=READ, structured_output=True)
+    async def get_commission_rate(gateway: str, vt_symbol: str) -> dict[str, Any]:
+        """Query the logged-in CTP account's raw futures commission ratios per money and lot."""
+        return await dispatch(("account:read",), query.commission_rate, gateway, vt_symbol)
+
+    @app.tool(annotations=READ, structured_output=True)
     async def get_contract(gateway: str, vt_symbol: str) -> dict[str, Any]:
         """Find a contract by gateway and full symbol. QMT resolves uncached securities from the venue."""
         return await dispatch(("market:read",), query.view, "contracts", gateway, contract=vt_symbol, limit=1)

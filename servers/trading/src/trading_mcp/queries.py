@@ -311,6 +311,12 @@ class Queries:
             raise RpcError("CONTRACT_NOT_AVAILABLE")
         return matches[0]
 
+    def commission_rate(self, gateway, vt_symbol):
+        status = self.status(gateway)["gateways"][gateway]
+        if status.get("kind") != "ctp":
+            raise RpcError("COMMISSION_UNSUPPORTED")
+        return self.rpc.call("get_commission_rate", gateway, vt_symbol)
+
     def resolve_qmt_contract(self, gateway, vt_symbol):
         try:
             item = self.rpc.call("resolve_contract", gateway, vt_symbol, retry=True)
